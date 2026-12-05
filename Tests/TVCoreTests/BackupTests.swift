@@ -2,6 +2,39 @@ import Foundation
 import Testing
 @testable import TVCore
 
+/// A 坚果云 server whose backup folder's parent was never made (#3151): the folder PROPFINDs
+/// 409, its parent 404s, and MKCOL makes one level at a time.
+private final class Nutstore409Protocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var made: [String] = []
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        // `url.path` drops the trailing slash the folders are asked with; this keeps it.
+        let path = url.path(percentEncoded: false)
+        let status: Int
+        switch request.httpMethod ?? "GET" {
+        case "PROPFIND":
+            // The folder answers 409 while its parent is missing, 404 once the parent exists,
+            // and 207 once the folder itself is made.
+            if path.hasSuffix("/Yingxia/") { status = Self.made.contains(path) ? 207 : (Self.made.contains("/dav/备份/") ? 404 : 409) }
+            else if path.hasSuffix("/备份/") { status = Self.made.contains(path) ? 207 : 404 }
+            else { status = 207 }
+        case "MKCOL":
+            Self.made.append(path)
+            status = 201
+        case "PUT": status = 201
+        default: status = 200
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: [:])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data())
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 /// Backups (#3020, #3057, #3049): the file's round trip, what older and newer files restore, that secrets stay out, and
 /// how Merge and Replace combine a backup with what a device has.
 @MainActor struct BackupTests {
@@ -163,6 +196,53 @@ import Testing
         #expect(used.defaults.object(forKey: "autoPlayNextEpisode") as? Bool == false)
     }
 
+    /// The viewer's own source groups (#3670) travel in a backup: the file's round trip, a version-1 file without them,
+    /// and how Merge and Replace combine them with this device's groups.
+    @Test func sourceGroupsRoundTripAndRestore() throws {
+        let singles = SourceFolder(id: "g1", name: "Singles", created: Date(timeIntervalSince1970: 100), keys: ["o|a", "o|b"])
+        let kids = SourceFolder(id: "g2", name: "Kids", created: Date(timeIntervalSince1970: 200), keys: ["o|c"])
+        var document = sample()
+        document.profiles[0].sourceGroups = [singles, kids]
+        let read = try BackupDocument.decode(document.encoded())
+        #expect(read == document)
+        #expect(read.version == BackupDocument.currentVersion)
+        #expect(BackupDocument.currentVersion >= 2)
+        #expect(read.profiles[0].sourceGroups == [singles, kids])
+        #expect(read.profiles[1].sourceGroups == nil)
+
+        // A version-1 file has no groups and restores as before, leaving this device's groups alone.
+        let old = try BackupDocument.decode(Data(#"{"format":"yingxia-backup","version":1,"profiles":[{"id":"main","pinnedSources":["o|a"]}]}"#.utf8))
+        #expect(old.profiles[0].sourceGroups == nil)
+        #expect(old.profiles[0].watchNowHidden == nil)
+        let kept = library()
+        kept.folders.adopt([kids])
+        _ = kept.restore(old.profiles[0], subscriptions: [], mode: .replace)
+        #expect(kept.folders.folders == [kids])
+        #expect(kept.pinned.savedKeys == ["o|a"])
+
+        // An empty device takes them, and its next backup carries them again.
+        let fresh = library()
+        _ = fresh.restore(read.profiles[0], subscriptions: [], mode: .merge)
+        #expect(fresh.folders.folders == [singles, kids])
+        #expect(fresh.snapshot(Profile.main, subscriptions: []).sourceGroups == [singles, kids])
+
+        // Merge: the same group (by id, or by name when made apart) gains the backup's sources after its own; a source
+        // already in a group here stays there; other groups are added.
+        let used = library()
+        let mine = SourceFolder(id: "local", name: "Singles", created: Date(timeIntervalSince1970: 50), keys: ["o|z", "o|c"])
+        used.folders.adopt([mine])
+        var synced = false
+        used.folders.onChange = { synced = true }
+        _ = used.restore(read.profiles[0], subscriptions: [], mode: .merge)
+        #expect(used.folders.folders.map(\.id) == ["local"])
+        #expect(used.folders.folders[0].keys == ["o|z", "o|c", "o|a", "o|b"])
+        #expect(synced)
+
+        // Replace leaves exactly the backup's.
+        _ = used.restore(read.profiles[0], subscriptions: [], mode: .replace)
+        #expect(used.folders.folders == [singles, kids])
+    }
+
     @Test func subscriptionLists() {
         let items = [SubscriptionList.Item(name: "饭太硬", address: "http://饭太硬.com/tv"),
                      SubscriptionList.Item(name: "", address: "https://a.example/s.json"),
@@ -215,6 +295,20 @@ import Testing
         #expect(server.title == "me@example.com · dav.jianguoyun.com")
         #expect(WebDAVBackupServer(address: "ftp://x", username: "").base == nil)
         #expect(WebDAVBackupServer(address: "http://u:p@127.0.0.1:8899", username: "").folder?.absoluteString == "http://127.0.0.1:8899/Yingxia/")
+    }
+
+    /// The folder's parent was never made, so the first PROPFIND answers 409 (#3151): the upload
+    /// makes the missing ancestors and succeeds instead of failing with a bare HTTP 409.
+    @Test func webDAVMissingParent409MakesAncestors() async throws {
+        Nutstore409Protocol.made = []
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Nutstore409Protocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let server = WebDAVBackupServer(address: "https://dav.jianguoyun.com/dav/备份/", username: "me@example.com")
+        let client = WebDAVBackupClient(server: server, password: "app-password", session: session)
+        try await client.upload(Data("backup".utf8), name: "backup.json")
+        #expect(Nutstore409Protocol.made == ["/dav/备份/", "/dav/备份/Yingxia/"])
     }
 
     /// Against a real server: `TVBOX_WEBDAV_BACKUP_URL=http://127.0.0.1:8899/ TVBOX_WEBDAV_BACKUP_USER=u TVBOX_WEBDAV_BACKUP_PASSWORD=p

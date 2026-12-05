@@ -125,6 +125,24 @@ private func document(_ origin: String, sites: [(key: String, api: String)]) thr
     #expect(row.map(\.key) == ["pin", "built-a", "built-b", "later", "earlier"])
 }
 
+// #4255: with Arrange Sources on, the viewer's order wins for the whole Watch Now row, pinned and built-in sources too;
+// sources it hasn't seen yet follow in the row's own order.
+@Test @MainActor func homeRowFollowsTheViewersOwnOrder() {
+    let defaults = UserDefaults(suiteName: "homeRowOrder-\(UUID().uuidString)")!
+    let origin = URL(string: "https://sub.example/config.json")!
+    let pin = source("pin"), builtIn = source("built"), a = source("a"), b = source("b"), fresh = source("fresh")
+    let groups = [
+        SourceGroup(kind: .builtIn, title: "Recommended", sites: [builtIn]),
+        SourceGroup(kind: .subscription("one"), title: "One", sites: [a, b, fresh]),
+    ]
+    let order = SourceOrder(defaults: defaults)
+    order.save([b, a, builtIn, pin], origin: origin)
+    let row = SourceGroups.homeRow(pinned: [pin], builtIn: [builtIn], groups: groups) { order.arrange($0, origin: origin) }
+    #expect(row.map(\.key) == ["b", "a", "built", "pin", "fresh"])
+    // Off, the row keeps pinned, then built-in, then the sources page.
+    #expect(SourceGroups.homeRow(pinned: [pin], builtIn: [builtIn], groups: groups).map(\.key) == ["pin", "built", "a", "b", "fresh"])
+}
+
 @Test func droppingAGroupMovesItTowardTheTarget() {
     let displayed = ["jia", "yi", "bing"]
     #expect(SubscriptionOrder.moving("jia", onto: "bing", in: displayed) == ["yi", "bing", "jia"])
@@ -143,4 +161,20 @@ private func document(_ origin: String, sites: [(key: String, api: String)]) thr
     let moved = SubscriptionOrder.applying(displayed: ["bing", "jia"], to: entries)
     #expect(moved.map(\.address) == ["bing", "yi", "jia"])
     #expect(moved.map(\.name) == ["Bing", "Yi", "Jia"])
+}
+
+/// TVBox's `style` (#3220): a rect wider than tall asks for landscape covers; no style, or a portrait one, keeps posters.
+@Test func coverStyleAsksForLandscapeOnlyWhenWide() {
+    func site(_ style: JSONValue?) -> Site {
+        var raw: [String: JSONValue] = ["key": .string("a")]
+        if let style { raw["style"] = style }
+        return Site(key: "a", name: "a", type: 3, api: "csp_A", raw: raw)
+    }
+    #expect(site(nil).coverRatio == nil)
+    #expect(!site(nil).landscapeCovers)
+    #expect(site(.object(["type": .string("rect"), "ratio": .number(1.597)])).landscapeCovers)
+    #expect(site(.object(["type": .string("rect"), "ratio": .string("1.78")])).coverRatio == 1.78)
+    #expect(!site(.object(["type": .string("rect"), "ratio": .number(0.75)])).landscapeCovers)
+    #expect(!site(.object(["type": .string("oval"), "ratio": .number(1.5)])).landscapeCovers)
+    #expect(!site(.object(["type": .string("list")])).landscapeCovers)
 }

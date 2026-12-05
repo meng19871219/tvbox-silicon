@@ -36,7 +36,7 @@ struct BackupSettingsView: View {
 
     var body: some View {
         SettingsPage(title: L10n.text("Backup & Restore"), symbol: "externaldrive.badge.timemachine",
-                     subtitle: L10n.text("Move your setup to another device, or keep a copy of it.")) {
+                     subtitle: L10n.text("Move your setup to another device, or keep a copy of it."), glassCards: true) {
             #if !os(tvOS)
             SettingsGroup(title: L10n.text("Backup File"), footer: fileMessage ?? BackupNote.contents) {
                 Button { export() } label: {
@@ -67,7 +67,11 @@ struct BackupSettingsView: View {
             }
             exportFile = nil
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in open(result) }
+        // `.data` as well as `.json`: a file whose UTI doesn't conform to public.json is greyed out by the
+        // picker, as a backup is under LiveContainer, where the UTI is unclear (#3608). The content is still
+        // validated on open — `BackupDocument.decode` rejects anything that isn't a backup. The picker hands over a
+        // copy, which LiveContainer needs too (see `copyingFileImporter`).
+        .copyingFileImporter(isPresented: $importing, allowedContentTypes: [.json, .data]) { result in open(result) }
         .task { if QABackup.action == "export" { export() } }
         #endif
     }
@@ -132,9 +136,9 @@ struct BackupSettingsView: View {
         }
     }
 
-    private func open(_ result: Result<URL, Error>) {
+    private func open(_ result: Result<[URL], Error>) {
         fileMessage = nil
-        guard case .success(let url) = result else { return }
+        guard case .success(let urls) = result, let url = urls.first else { return }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -204,7 +208,8 @@ struct WebDAVBackupServerView: View {
     private var canSave: Bool { !checking && !address.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
-        SettingsPage(title: L10n.text("WebDAV Server"), symbol: "server.rack", subtitle: L10n.text("Where backups go.")) {
+        SettingsPage(title: L10n.text("WebDAV Server"), symbol: "server.rack", subtitle: L10n.text("Where backups go."),
+                     glassCards: true) {
             SettingsGroup(footer: BackupNote.jianguoyun) {
                 #if os(tvOS)
                 TVSettingsField(title: L10n.text("Address"), text: $address, emptyValue: WebDAVBackupServer.jianguoyun)
@@ -273,7 +278,8 @@ struct RemoteBackupsView: View {
     @State private var error: String?
 
     var body: some View {
-        SettingsPage(title: L10n.text("Restore from Server"), symbol: "clock.arrow.circlepath", subtitle: BackupCenter.shared.server?.title) {
+        SettingsPage(title: L10n.text("Restore from Server"), symbol: "clock.arrow.circlepath",
+                     subtitle: BackupCenter.shared.server?.title, glassCards: true) {
             if let backups, !backups.isEmpty {
                 SettingsGroup(footer: L10n.text("The newest 10 are kept.")) {
                     ForEach(backups) { backup in
@@ -340,7 +346,8 @@ struct RestoreBackupView: View {
     }
 
     var body: some View {
-        SettingsPage(title: L10n.text("Restore Backup"), symbol: "arrow.counterclockwise.circle", subtitle: subtitle) {
+        SettingsPage(title: L10n.text("Restore Backup"), symbol: "arrow.counterclockwise.circle", subtitle: subtitle,
+                     glassCards: true) {
             if let document {
                 #if os(tvOS)
                 // The choice first: the remote reaches it without passing every count.
@@ -472,7 +479,7 @@ struct SubscriptionListExportView: View {
     var body: some View {
         let items = store.subscriptionListItems
         let text = SubscriptionList.text(items)
-        SettingsPage(title: L10n.text("Export Subscriptions")) {
+        SettingsPage(title: L10n.text("Export Subscriptions"), glassCards: true) {
             SettingsGroup(footer: items.isEmpty ? L10n.text("No subscriptions with a web address yet. Subscriptions imported from files aren't listed.")
                           : L10n.text("%lld addresses. Subscriptions imported from files aren't listed.", items.count)) {
                 Text(items.isEmpty ? "—" : text)
@@ -495,7 +502,9 @@ struct SubscriptionListExportView: View {
                         BackupActionLabel(symbol: "doc.on.doc", tint: .blue, title: L10n.text("Copy"), value: copied ? L10n.text("Copied") : nil)
                     }
                     .formRowButton().tint(.primary)
-                    ShareLink(item: text) {
+                    // A preview of its own: given bare addresses, the share sheet fetched them to show the first one,
+                    // and a slow or unreachable host left it on Loading (#3666).
+                    ShareLink(item: text, preview: SharePreview(L10n.text("Export Subscriptions"))) {
                         BackupActionLabel(symbol: "square.and.arrow.up", tint: .green, title: L10n.text("Share…"))
                     }
                     .tint(.primary)
@@ -515,7 +524,7 @@ struct SubscriptionListImportView: View {
 
     var body: some View {
         let items = SubscriptionList.parse(text)
-        SettingsPage(title: L10n.text("Import Subscription List")) {
+        SettingsPage(title: L10n.text("Import Subscription List"), glassCards: true) {
             SettingsGroup(footer: L10n.text("Paste addresses, one per line; a name before an address, as in name,address, names it.")) {
                 TextEditor(text: $text)
                     .font(.system(.footnote, design: .monospaced))

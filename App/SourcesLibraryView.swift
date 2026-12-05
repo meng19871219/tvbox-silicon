@@ -1,5 +1,6 @@
 import SwiftUI
 import TVCore
+import UniformTypeIdentifiers
 
 // MARK: The Sources tab
 
@@ -10,7 +11,9 @@ import TVCore
 struct SourcesLibraryView: View {
     @Environment(Store.self) private var store
     @Environment(\.openRoute) private var openRoute
-    @AppStorage(Store.autoUpdateKey) private var updatesOnLaunch = false
+    /// Update on Launch. @StoredSetting, not @AppStorage: the row is drawn in the ScrollViewReader's closure, which iOS 17
+    /// didn't redraw for this dotted key, so the switch looked stuck (#3926).
+    @StoredSetting(Store.autoUpdateKey) private var updatesOnLaunch = false
     /// The chip picked this visit. Not saved: the tab always opens on everything.
     @State private var filterKey = LibraryFilter.all.rawValue
     @State private var accounts = CloudDriveAccounts()
@@ -22,10 +25,26 @@ struct SourcesLibraryView: View {
     /// The server being added (a blank one) or edited.
     @State private var editingServer: AListServer?
     @State private var removingServer: AListServer?
+    #if !os(tvOS)
+    /// Folders on this device (#2755), the one being removed, and what the system's picker is choosing: a folder to
+    /// add, or a file to play.
+    @State private var localFolders: [LocalFolder] = []
+    @State private var removingFolder: LocalFolder?
+    @State private var picks = false
+    @State private var picksFolder = true
+    @State private var localError: String?
+    /// A source's name being looked for (#3668): the page then lists the sources that match, from every subscription.
+    @State private var sourceQuery = ""
+    #endif
     @State private var adding = false
     @State private var hidingSources = false
     @State private var arrangingOrder = false
+    /// Signed-out drives take room on the page without ever holding anything (#4010).
+    @StoredSetting(Self.hideSignedOutKey) private var hidesSignedOut = false
+    static let hideSignedOutKey = "cloud.hideSignedOut"
     @State private var removing: SubscriptionEntry?
+    /// A group of the viewer's own being renamed from its card (#3670).
+    @State private var namingFolder: SourceFolderNaming?
     /// A page opened from a menu outside a stack that takes `openRoute`.
     @State private var pushed: Route?
 
@@ -41,7 +60,7 @@ struct SourcesLibraryView: View {
         let ownsBuiltIns = store.subscriptions.contains { entry in bringsBuiltIns(entry) }
         let collections = groups.filter { group in
             switch group.kind {
-            case .pinned, .telegram: !group.sites.isEmpty
+            case .pinned, .telegram, .folder: !group.sites.isEmpty
             case .builtIn: !group.sites.isEmpty && !ownsBuiltIns
             case .subscription, .hidden: false
             }
@@ -57,6 +76,10 @@ struct SourcesLibraryView: View {
                             browse: { open { SitesView() } }, add: openAdd,
                             jump: { section in
                                 filterKey = LibraryFilter.all.rawValue
+                                #if !os(tvOS)
+                                // The sections are back in place of a search's matches, so there is one to scroll to.
+                                sourceQuery = ""
+                                #endif
                                 Task { @MainActor in
                                     try? await Task.sleep(for: .milliseconds(60))
                                     withAnimation(.smooth(duration: 0.4)) { proxy.scrollTo("library." + section, anchor: .top) }
@@ -66,23 +89,36 @@ struct SourcesLibraryView: View {
                 .id("library.top")
                 // A failed add or refresh; a good one shows in the cards themselves.
                 if let message = store.importError { StatusNotice(text: message) }
-                if filters.count > 2 { filterChips }
-                if shows(.subscriptions) { subscriptionSection(groups: groups, collections: collections) }
-                if shows(.drives) { driveSection }
-                if shows(.accounts), !platformAccounts.isEmpty { accountSection }
-                if shows(.live), hasLive { liveSection }
-                if shows(.music), !store.lxSources.isEmpty { musicSection }
-                if shows(.manga), !MangaStore.shared.repositories.isEmpty { mangaSection }
-                if shows(.novels), hasNovels { novelSection }
-                if shows(.subscriptions), !store.subscriptions.isEmpty || store.subscription != nil { manageSection(sites: sites) }
+                #if !os(tvOS)
+                // Under the counts, where the sources are counted: the field stays put while the page below it changes.
+                if !sites.isEmpty { SourceFilterField(query: $sourceQuery).accessibilityIdentifier("sources.find") }
+                let needle = sourceQuery.trimmingCharacters(in: .whitespaces)
+                if !sites.isEmpty, !needle.isEmpty {
+                    SourceSearchMatches(query: needle)
+                } else {
+                    sections(groups: groups, collections: collections, sites: sites)
+                }
+                #else
+                sections(groups: groups, collections: collections, sites: sites)
+                #endif
             }
             #if os(macOS)
             // The iPad's width: a wide window gets margins, not wider banners and longer rows of tiles.
             .frame(maxWidth: 1000)
             #endif
             .pageContainer()
+            #if os(iOS)
+            // Scrolled to the end, the last tile ("Turn Subscriptions On or Off") could stay half under the tab bar (#4410).
+            .tabBarClearance()
+            #endif
             .animation(.smooth(duration: 0.3), value: filterKey)
         }
+        #if !os(tvOS)
+        .scrollDismissesKeyboard(.interactively)
+        #endif
+        // Where the page is scrolled to: returning from Manage or a sheet reloads the page, and without this
+        // the list rebuilt at the top (#3638).
+        .modifier(KeepsScrollPosition())
         #if os(iOS)
         // Refresh All, which the banner no longer carries.
         .refreshable { if !store.subscriptions.isEmpty { await store.refreshSubscriptions() } }
@@ -112,6 +148,22 @@ struct SourcesLibraryView: View {
         }
         .screenBackdrop()
         .tabTitle(L10n.text("Sources"))
+    }
+
+    /// The library's sections, under the chips that pick them.
+    @ViewBuilder private func sections(groups: [SourceGroup], collections: [SourceGroup], sites: [Site]) -> some View {
+        if filters.count > 2 { filterChips }
+        if shows(.subscriptions) { subscriptionSection(groups: groups, collections: collections) }
+        if shows(.drives) { driveSection }
+        #if !os(tvOS)
+        if shows(.drives) { localSection }
+        #endif
+        if shows(.accounts), !platformAccounts.isEmpty { accountSection }
+        if shows(.live), hasLive { liveSection }
+        if shows(.music), !store.lxSources.isEmpty { musicSection }
+        if shows(.manga), !MangaStore.shared.repositories.isEmpty { mangaSection }
+        if shows(.novels), hasNovels { novelSection }
+        if shows(.subscriptions), !store.subscriptions.isEmpty || store.subscription != nil { manageSection(sites: sites) }
     }
 
     var body: some View {
@@ -161,12 +213,39 @@ struct SourcesLibraryView: View {
             Button(L10n.text("Remove Server"), role: .destructive) { try? AListServers.remove(server.id); reload() }
             Button(L10n.text("Cancel"), role: .cancel) {}
         }
+        #if !os(tvOS)
+        .confirmationDialog(L10n.text("Remove %@ from Cloud Files?", removingFolder?.name ?? ""),
+                            isPresented: Binding(get: { removingFolder != nil }, set: { if !$0 { removingFolder = nil } }),
+                            titleVisibility: .visible, presenting: removingFolder) { folder in
+            Button(L10n.text("Remove Folder"), role: .destructive) {
+                do { try LocalFolders.remove(folder.id); localError = nil } catch { localError = error.localizedDescription }
+                reload()
+            }
+            Button(L10n.text("Cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(L10n.text("Its files stay where they are."))
+        }
+        // The system's picker, in place: the folder or file is read where it is, never copied.
+        .fileImporter(isPresented: $picks, allowedContentTypes: picksFolder ? [.folder] : [.audiovisualContent, .data]) { result in
+            switch result {
+            case .success(let url) where picksFolder:
+                do { try LocalFolders.add(url); localError = nil } catch {
+                    Diagnostics.shared.failure("files", "add local folder", error)
+                    localError = error.localizedDescription
+                }
+                reload()
+            case .success(let url): store.playLocalFile(url)
+            case .failure(let failure): localError = failure.localizedDescription
+            }
+        }
+        #endif
         .alert(L10n.text("Remove “%@”", removing?.title ?? ""),
                isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                presenting: removing) { entry in
             Button(L10n.text("Remove"), role: .destructive) { store.removeSubscription(entry) }
             Button(L10n.text("Cancel"), role: .cancel) {}
         }
+        .sourceFolderNaming($namingFolder)
         .navigationDestination(item: $pushed) { $0.build() }
         .onAppear(perform: reload)
         .onChange(of: store.section) { _, section in if section == .sites { reload() } }
@@ -175,6 +254,27 @@ struct SourcesLibraryView: View {
         .task {
             let defaults = UserDefaults.standard
             if let kind = defaults.string(forKey: "qaSourcesFilter") { filterKey = kind }
+            #if !os(tvOS)
+            // `-qaSourcesFind <text>` looks for sources by that name (#3668).
+            if let text = defaults.string(forKey: "qaSourcesFind") { sourceQuery = text }
+            #endif
+            // `-qaSourceGroup '<name>=<source key>,<source key>'` files those sources in a group of that name (#3670).
+            if let spec = defaults.string(forKey: "qaSourceGroup") { await qaSourceGroup(spec) }
+            // `-qaCheckSources 1` opens Check Sources, which starts a check (#3626).
+            if defaults.bool(forKey: "qaCheckSources") {
+                try? await Task.sleep(for: .seconds(1))
+                open { SourceCheckView() }
+            }
+            // `-qaBrowseSources 1` opens the sources list with its health summary; `check` also checks every source.
+            if let browse = defaults.string(forKey: "qaBrowseSources") {
+                try? await Task.sleep(for: .seconds(1))
+                if browse == "check" {
+                    // A QA subscription is still importing at launch: wait for its sources.
+                    for _ in 0..<120 where store.sourceGroups(includeHidden: false).isEmpty { try? await Task.sleep(for: .milliseconds(500)) }
+                    store.checkSources()
+                }
+                open { SitesView() }
+            }
             // `-qaOpenDrive quark` opens a signed-in drive's files, as its tile does.
             if let key = defaults.string(forKey: "qaOpenDrive"), let drive = CloudFiles.drive(key: key) {
                 try? await Task.sleep(for: .seconds(1))
@@ -245,9 +345,15 @@ struct SourcesLibraryView: View {
                     ForEach(collections) { group in
                         RouteLink { SitesView(only: group.id) } label: { CollectionCard(group: group) }
                             .tileButton()
+                            .contextMenu {
+                                if let folder = group.folderID.flatMap(store.sourceFolders.folder(id:)) {
+                                    SourceFolderActions(folder: folder) { namingFolder = .rename($0) }
+                                }
+                            }
                             .accessibilityIdentifier("sources.collection." + group.id)
                     }
-                    ForEach(store.subscriptions) { entry in
+                    // A subscription whose sources all went into the viewer's own groups shows as those groups (#3670).
+                    ForEach(store.subscriptions.filter { !store.isFiledAway($0, groups: groups) }) { entry in
                         subscriptionCard(entry, group: groups.first { $0.id == entry.address }
                                          ?? (bringsBuiltIns(entry) ? groups.first { $0.kind == .builtIn } : nil))
                     }
@@ -284,6 +390,8 @@ struct SourcesLibraryView: View {
             Button { open { Self.settingsPage(entry) } } label: {
                 Label(L10n.text("Subscription Settings"), systemImage: "slider.horizontal.3")
             }
+            // tvOS has no pasteboard.
+            #if !os(tvOS)
             Button {
                 // The address the row stands for, to share or paste elsewhere (#3466).
                 #if os(macOS)
@@ -295,6 +403,7 @@ struct SourcesLibraryView: View {
             } label: {
                 Label(L10n.text("Copy"), systemImage: "doc.on.doc")
             }
+            #endif
             Button(role: .destructive) { removing = entry } label: { Label(L10n.text("Remove"), systemImage: "trash") }
                 .tint(.red)
     }
@@ -318,11 +427,14 @@ struct SourcesLibraryView: View {
     private var driveSection: some View {
         let providers = CloudProvider.shown(store)
         let connected = providers.filter { $0.isSignedIn(accounts) }.count
+        // With the switch on, only the signed-in drives stay; when none is, all of them do, so there is
+        // still a drive to sign in to (#4010).
+        let shownDrives = hidesSignedOut && connected > 0 ? providers.filter { $0.isSignedIn(accounts) } : providers
         return LibrarySection(id: "drives", title: L10n.text("Cloud Drives"), count: connected,
                               countLabel: L10n.text("%lld connected", connected),
                               footer: LibraryNote.drives(store.extrasUnlocked)) {
             LazyVGrid(columns: LibraryMetrics.tileColumns, alignment: .leading, spacing: LibraryMetrics.gridSpacing) {
-                ForEach(providers) { provider in
+                ForEach(shownDrives) { provider in
                     let signedIn = provider.isSignedIn(accounts)
                     Group {
                         // A signed-in drive opens its files; Aliyun Drive and Xunlei only lend their sign-ins to plugins.
@@ -371,8 +483,93 @@ struct SourcesLibraryView: View {
                 .tileButton()
                 .accessibilityIdentifier("sources.addServer")
             }
+            #if !os(tvOS)
+            // The switch is offered when there is something to hide and something to keep (#4010).
+            if connected > 0, connected < providers.count {
+                Toggle(isOn: $hidesSignedOut) {
+                    Text(L10n.text("Hide Signed-Out Drives")).font(LibraryFont.footnote)
+                }
+                .toggleStyle(.switch).settingsSwitch()
+                .padding(.top, 2)
+                .accessibilityIdentifier("sources.hideSignedOut")
+            }
+            #endif
         }
     }
+
+    #if !os(tvOS)
+    /// Folders on this device (#2755): picked in the Files app or Finder and kept by bookmark, and on iPhone and iPad the
+    /// app's own folder in Files. Their files play where they are, as a WebDAV share's do. Apple TV has no files to pick.
+    private var localSection: some View {
+        LibrarySection(id: "local", title: L10n.text("Local Files"), footer: localError ?? Self.localFooter) {
+            LazyVGrid(columns: LibraryMetrics.tileColumns, alignment: .leading, spacing: LibraryMetrics.gridSpacing) {
+                ForEach(localFolders) { folder in
+                    let drive = CloudFilesDrive.local(folder)
+                    RouteLink { CloudFolderView(drive: drive, folder: drive.root, name: folder.name) } label: {
+                        ConnectTile(title: folder.name, status: Self.place(of: folder), connected: false, tint: drive.tint) {
+                            GlyphTile(symbol: folder.bookmark == nil ? "k-smartphone-blue" : "k-folder-blue", tint: drive.tint, size: LibraryMetrics.tileIcon)
+                        }
+                    }
+                    .tileButton()
+                    .contextMenu {
+                        if folder.bookmark != nil {
+                            Button(L10n.text("Remove Folder"), systemImage: "trash", role: .destructive) { removingFolder = folder }
+                        }
+                    }
+                    .accessibilityIdentifier("sources.local." + folder.name)
+                }
+                Button { picksFolder = true; picks = true } label: {
+                    ConnectTile(title: L10n.text("Add Folder"), status: "", connected: false, tint: .secondary) {
+                        GlyphTile(symbol: "k-plus-square-gray", tint: .primary, size: LibraryMetrics.tileIcon)
+                    }
+                }
+                .tileButton()
+                .accessibilityIdentifier("sources.addFolder")
+                Button { picksFolder = false; picks = true } label: {
+                    ConnectTile(title: L10n.text("Play a File"), status: "", connected: false, tint: .secondary) {
+                        GlyphTile(symbol: "k-play-cyan", tint: .cyan, size: LibraryMetrics.tileIcon)
+                    }
+                }
+                .tileButton()
+                .accessibilityIdentifier("sources.playFile")
+                PhotosVideoTile(failure: $localError)
+            }
+        }
+    }
+
+    private static var localFooter: String {
+        #if os(iOS)
+        L10n.text("Add a folder from the Files app: on this device, a USB drive, a file server or iCloud Drive. Videos put in Files › %@ show under On This Device. Nothing is copied: videos play where they are.", appFolder)
+        #else
+        L10n.text("Add a folder on this Mac or a drive attached to it. Nothing is copied: videos play where they are.")
+        #endif
+    }
+
+    /// Where a folder is, under its name.
+    private static func place(of folder: LocalFolder) -> String {
+        #if os(iOS)
+        // The tile has room for Files' place alone; the footer gives the whole path.
+        if folder.bookmark == nil { return device }
+        // A sandbox path means nothing to the viewer; iCloud Drive's does have a name.
+        return folder.path.contains("/Mobile Documents/") ? L10n.text("iCloud Drive") : ""
+        #else
+        return (folder.path as NSString).abbreviatingWithTildeInPath
+        #endif
+    }
+
+    #if os(iOS)
+    /// The app's folder as Files names it: On My iPhone › Yingxia.
+    private static var appFolder: String {
+        let app = Bundle.main.localizedInfoDictionary?["CFBundleDisplayName"] as? String
+            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Yingxia"
+        return device + " › " + app
+    }
+
+    private static var device: String {
+        UIDevice.current.userInterfaceIdiom == .pad ? L10n.text("On My iPad") : L10n.text("On My iPhone")
+    }
+    #endif
+    #endif
 
     private var accountSection: some View {
         LibrarySection(id: "accounts", title: L10n.text("Accounts"), count: platformAccounts.filter(\.signedIn).count,
@@ -472,6 +669,8 @@ struct SourcesLibraryView: View {
                     Label(L10n.text(source.enabled ? "Turn Off" : "Turn On"), systemImage: source.enabled ? "pause.circle" : "play.circle")
                 }
             }
+            // tvOS has no pasteboard.
+            #if !os(tvOS)
             Button {
                 // The entry's own identifier: the list's address, or the source's id, to share elsewhere (#3501).
                 #if os(macOS)
@@ -483,6 +682,7 @@ struct SourcesLibraryView: View {
             } label: {
                 Label(L10n.text("Copy"), systemImage: "doc.on.doc")
             }
+            #endif
             Button(role: .destructive) { extra.remove() } label: { Label(L10n.text("Remove"), systemImage: "trash") }
                 .tint(.red)
     }
@@ -501,6 +701,13 @@ struct SourcesLibraryView: View {
                     }
                     .tileButton()
                     .accessibilityIdentifier("sources.hiddenSources")
+                }
+                if !sites.isEmpty {
+                    RouteLink { SourceCheckView() } label: {
+                        LibraryRow(symbol: "k-circle-check-green", tint: .green, title: L10n.text("Check Sources"), value: store.sourceCheckSummary)
+                    }
+                    .tileButton()
+                    .accessibilityIdentifier("sources.check")
                 }
                 if sites.count > 1 {
                     Button { arrangingOrder = true } label: {
@@ -521,6 +728,14 @@ struct SourcesLibraryView: View {
                     .accessibilityIdentifier("sources.arrangeSubscriptions")
                 }
                 #endif
+                // Only when the subscription lists DoH servers to choose from (#3661).
+                if !EncryptedDNS.shared.providers.isEmpty {
+                    RouteLink { EncryptedDNSView() } label: {
+                        LibraryRow(symbol: "k-globe-mint", tint: .mint, title: L10n.text("DNS over HTTPS"), value: EncryptedDNSView.summary)
+                    }
+                    .tileButton()
+                    .accessibilityIdentifier("sources.doh")
+                }
                 if !store.subscriptions.isEmpty {
                     Button { updatesOnLaunch.toggle() } label: {
                         LibraryRow(symbol: "k-rotate-cw-green", tint: .green, title: L10n.text("Update on Launch"),
@@ -544,6 +759,17 @@ struct SourcesLibraryView: View {
                     .tileButton()
                     .accessibilityIdentifier("sources.removeSubscriptions")
                 }
+                #if !os(tvOS)
+                // Apple TV turns a subscription off on its own page (#1184); a batch switch is iPhone and iPad and Mac.
+                if store.subscriptions.count > 1 {
+                    RouteLink { TurnSubscriptionsView() } label: {
+                        LibraryRow(symbol: "l-power", tint: .green, title: L10n.text("Turn Subscriptions On or Off"),
+                                   value: L10n.text("Several at once"))
+                    }
+                    .tileButton()
+                    .accessibilityIdentifier("sources.turnSubscriptions")
+                }
+                #endif
             }
         }
     }
@@ -568,11 +794,89 @@ struct SourcesLibraryView: View {
         accounts = (try? CloudDriveAccounts.load()) ?? CloudDriveAccounts()
         platformAccounts = LibraryAccount.all(store)
         servers = AListServers.load()
+        #if !os(tvOS)
+        localFolders = LocalFolders.folders()
+        #endif
     }
 
     private func signOut(_ provider: CloudProvider) {
         CloudProvider.signOut(provider)
         reload()
+    }
+
+    #if DEBUG
+    private func qaSourceGroup(_ spec: String) async {
+        let parts = spec.split(separator: "=", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return }
+        let keys = Set(parts[1].split(separator: ",").map(String.init))
+        func listed() -> [Site] { store.subscription?.sites.filter { keys.contains($0.sourceKey) || keys.contains($0.key) } ?? [] }
+        // Waits for every subscription that brings them to load.
+        for _ in 0..<60 where Set(listed().map(\.sourceKey)).count < keys.count { try? await Task.sleep(for: .milliseconds(500)) }
+        guard let config = store.subscription else { return }
+        let sites = listed()
+        guard store.sourceFolders.folders.allSatisfy({ $0.name != parts[0] }) else { return }
+        store.sourceFolders.create(named: parts[0], with: sites, origin: config.origin)
+    }
+    #endif
+}
+
+/// The subscription's DNS-over-HTTPS servers (#3661): off, or the one that looks up the app's own requests
+/// (`EncryptedDNS`).
+struct EncryptedDNSView: View {
+    private var dns: EncryptedDNS { .shared }
+
+    /// The Manage row's value: the server in use, or why none is.
+    @MainActor static var summary: String {
+        switch EncryptedDNS.shared.state {
+        case .off: L10n.text("Off")
+        case .checking: L10n.text("Checking…")
+        case .on(let provider): provider.name
+        case .unreachable: L10n.text("Server didn't answer")
+        }
+    }
+
+    var body: some View {
+        SettingsPage(title: L10n.text("DNS over HTTPS"), symbol: "globe") {
+            SettingsGroup(footer: L10n.text("Your subscription lists these DNS-over-HTTPS servers. The one you choose looks up the addresses of the app's own requests: sources, scripts and subscription updates. Video playback and web pages keep the system's DNS, a VPN's DNS still comes first, and names on your local network may not resolve while a server is on.")) {
+                row(title: L10n.text("Off"), detail: L10n.text("Use the system's DNS"), chosen: dns.choice == nil) { dns.choose(nil) }
+                ForEach(dns.providers, id: \.url) { provider in
+                    row(title: provider.name, detail: URL(string: provider.url)?.host() ?? provider.url, chosen: dns.choice == provider.url,
+                        busy: dns.state == .checking(provider), failed: dns.state == .unreachable(provider)) { dns.choose(provider.url) }
+                }
+            }
+            if case .unreachable(let provider) = dns.state {
+                SettingsGroup(footer: L10n.text("%@ didn't answer, so the system's DNS is still in use.", provider.name)) {
+                    SettingsActionRow(symbol: "arrow.clockwise", title: L10n.text("Try Again")) { dns.retry() }
+                }
+            }
+        }
+    }
+
+    private func row(title: String, detail: String, chosen: Bool, busy: Bool = false, failed: Bool = false,
+                     action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            #if os(tvOS)
+            TVSettingsRowLabel(title: title, detail: detail, busy: busy) {
+                Image(systemName: "checkmark").font(.system(size: 26, weight: .semibold)).opacity(chosen ? 1 : 0)
+            }
+            #else
+            LabeledContent {
+                if busy { ProgressView().appControlSize(.small) }
+                else if chosen { Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(systemAccent) }
+            } label: {
+                FormLabel(symbol: failed ? "exclamationmark.triangle.fill" : "globe", tint: failed ? Brand.amber : chosen ? .mint : .gray,
+                          title: title, subtitle: detail)
+            }
+            #endif
+        }
+        #if os(tvOS)
+        .glassRow()
+        #else
+        .formRowButton()
+        // The rows choose; the system's link blue on every title read as a page of links.
+        .tint(.primary)
+        #endif
+        .accessibilityAddTraits(chosen ? .isSelected : [])
     }
 }
 
@@ -657,7 +961,7 @@ struct LibraryAccount: Identifiable {
     }
     @MainActor @ViewBuilder var page: some View {
         switch kind {
-        case .bilibili: BilibiliAccountView()
+        case .bilibili: BilibiliAccountView(opensSource: true)
         case .douyin: DouyinAccountView()
         case .source(let signIn): SourceAccountView(signIn: signIn)
         }
@@ -1175,12 +1479,13 @@ private struct SubscriptionCard: View {
                     .font(LibraryFont.caption)
                     .lineLimit(1)
                 }
-                // The refresh time gets its own line: beside the counts a long name squeezes it out (#3576).
-                status(copy: copy, ink: ink)
-                    .font(LibraryFont.caption)
-                    .lineLimit(1)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
+            // At the end of the card, before its chevron: what's wrong first, then when the list was last fetched, so a
+            // problem never hides the time. The name and file give way before it does.
+            status(copy: copy, ink: ink)
+                .font(LibraryFont.caption)
+                .layoutPriority(1)
             #if !os(tvOS)
             Image(systemName: "chevron.right").font(LibraryFont.footnote.weight(.semibold)).foregroundStyle(.tertiary)
             #endif
@@ -1222,24 +1527,41 @@ private struct SubscriptionCard: View {
             .foregroundStyle(ink.primary.opacity(0.8))
     }
 
-    /// A coloured dot and a few words: when it was refreshed, or what's wrong.
+    /// A coloured dot and a few words: what's wrong, if anything, then when the list was last fetched. The time is the
+    /// copy in use, from its last successful refresh: a failed one keeps the old copy, and a later success replaces it
+    /// and clears the error. Refresh All skips switched-off subscriptions, so theirs stays when they were last updated.
     @ViewBuilder private func status(copy: Subscription?, ink: FocusInk) -> some View {
         let failing = sites.filter { store.health(of: $0) == .failing }.count
-        let (color, text): (Color, String) = if store.subscriptionErrors[entry.address] != nil {
+        let date = copy?.importedAt
+        let issue: (Color, String)? = if store.subscriptionErrors[entry.address] != nil {
             (Brand.amber, L10n.text("Couldn't refresh"))
         } else if !entry.enabled {
             (.gray, L10n.text("Off"))
         } else if failing > 0 {
             (Brand.amber, L10n.text("%lld not responding", failing))
-        } else if let date = copy?.importedAt {
-            (.green, L10n.text("Updated %@", date.formatted(.relative(presentation: .named))))
         } else {
-            (.gray, L10n.text("Not loaded yet"))
+            nil
         }
-        HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(text).foregroundStyle(ink.secondary)
+        let (color, text): (Color, String) = if let issue { issue }
+            else if let date { (.green, L10n.text("Updated %@", relative(date))) }
+            else { (.gray, L10n.text("Not loaded yet")) }
+        VStack(alignment: .trailing, spacing: 3) {
+            HStack(spacing: 5) {
+                Circle().fill(color).frame(width: 6, height: 6)
+                Text(text).foregroundStyle(ink.secondary)
+            }
+            // Under a problem, the time on a line of its own.
+            if issue != nil, let date {
+                Text(L10n.text("Updated %@", relative(date))).foregroundStyle(ink.secondary.opacity(0.8))
+            }
         }
+        .lineLimit(1)
+        .multilineTextAlignment(.trailing)
+    }
+
+    /// "8 sec. ago": the short form, so the end of the card stays narrow.
+    private func relative(_ date: Date) -> String {
+        date.formatted(.relative(presentation: .named, unitsStyle: .abbreviated))
     }
 }
 
@@ -1291,6 +1613,7 @@ private struct CollectionCard: View {
         switch group.kind {
         case .pinned: ("k-pin-amber", Brand.amber, L10n.text("Sources you pinned"))
         case .telegram: ("k-send-cyan", Brand.cyan, L10n.text("Your Telegram channels"))
+        case .folder: ("k-folder-blue", .blue, L10n.text("Your own group"))
         default: ("k-sparkles-indigo", Brand.indigo, L10n.text("Included with Yingxia"))
         }
     }
@@ -1316,23 +1639,122 @@ private struct StatusBadge: View {
 struct LineIcon: View {
     let name: String
     var size: CGFloat = 16
+    @AppStorage(IconStyle.key) private var style = IconStyle.kubai
     var body: some View {
-        Image(name).renderingMode(.template).resizable().scaledToFit()
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
+        if style == .symbols, let symbol = IconStyle.symbol(for: name) {
+            Image(systemName: symbol).resizable().scaledToFit()
+                .fontWeight(.medium)
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        } else {
+            Image(name).renderingMode(.template).resizable().scaledToFit()
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        }
     }
+}
+
+/// Settings › Appearance › Icon Style (#3698): the Kubai artwork (glossy, coloured, moving while pressed) or the plain SF
+/// Symbols the app drew before it. Some people found the artwork hard to get used to. One switch for every place that
+/// draws Kubai art: Settings rows and tiles, the More tiles, the Sources page and its chips, the account card.
+enum IconStyle: String, CaseIterable, Identifiable {
+    case kubai, symbols
+    static let key = "iconStyle"
+    var id: String { rawValue }
+    var title: String { self == .kubai ? "Kubai" : L10n.text("System Symbols") }
+
+    /// What the app draws now, for code outside a view (views read the key with `@AppStorage`).
+    static var current: IconStyle {
+        UserDefaults.standard.string(forKey: key).flatMap(IconStyle.init(rawValue:)) ?? .kubai
+    }
+
+    /// The SF Symbol standing in for a Kubai artwork (`k-<icon>-<colour>`) or line glyph (`l-<icon>`); nil for a name
+    /// that is neither, or an icon missing here, which keeps its artwork.
+    static func symbol(for name: String) -> String? {
+        guard let icon = icon(of: name) else { return nil }
+        return plainSymbols[icon]
+    }
+
+    /// The artwork's own colour, for a symbol drawn where the artwork brought its colour with it (a `.primary` tint).
+    static func color(of name: String) -> Color? {
+        guard name.hasPrefix("k-"), let last = name.split(separator: "-").last else { return nil }
+        return colors[String(last)]
+    }
+
+    /// `k-radio-tower-pink` → `radio-tower`; `l-book-open` → `book-open`.
+    private static func icon(of name: String) -> String? {
+        if name.hasPrefix("l-") { return String(name.dropFirst(2)) }
+        guard name.hasPrefix("k-") else { return nil }
+        var parts = name.dropFirst(2).split(separator: "-").map(String.init)
+        if let last = parts.last, colors[last] != nil, parts.count > 1 { parts.removeLast() }
+        return parts.joined(separator: "-")
+    }
+
+    private static let colors: [String: Color] = [
+        "amber": Brand.amber, "blue": .blue, "brown": .brown, "coral": Color(red: 1, green: 0.45, blue: 0.38), "cyan": Brand.cyan,
+        "gray": .gray, "green": .green, "indigo": Brand.indigo, "mint": .mint, "orange": .orange, "pink": .pink,
+        "purple": .purple, "red": .red, "rose": Brand.rose, "slate": Color(red: 0.4, green: 0.45, blue: 0.53), "teal": .teal,
+        "violet": Color(red: 0.55, green: 0.36, blue: 0.96), "yellow": .yellow,
+    ]
+
+    /// Kubai icon → SF Symbol, mostly the symbol the artwork replaced (`KubaiSymbols` the other way round).
+    private static let plainSymbols: [String: String] = [
+        "app-window": "macwindow", "apple": "apple.logo", "archive": "archivebox.fill", "arrow-down": "arrow.down.to.line",
+        "arrow-left": "arrow.left", "arrow-right": "arrow.right.to.line", "arrow-up": "arrow.up.to.line",
+        "arrow-up-down": "arrow.up.arrow.down", "audio-lines": "waveform", "badge-verified": "checkmark.seal.fill", "ban": "nosign",
+        "bell": "bell.fill", "bold": "bold", "book": "text.book.closed.fill", "book-open": "book.fill", "bug": "ladybug.fill",
+        "calendar": "calendar", "calendar-clock": "calendar.badge.clock", "circle": "circle.fill", "circle-check": "checkmark.circle.fill",
+        "circle-minus": "minus.circle.fill", "circle-plus": "plus.circle.fill", "circle-x": "xmark.circle.fill",
+        "clapperboard": "film.stack.fill", "cloud": "cloud.fill", "cloud-sun": "cloud.sun.fill", "cloud-upload": "icloud.and.arrow.up.fill",
+        "compass": "safari.fill", "copy": "doc.on.doc", "copy-plus": "plus.square.on.square", "cpu": "cpu",
+        "database": "cylinder.split.1x2.fill", "download": "arrow.down.circle.fill", "expand": "arrow.up.left.and.arrow.down.right",
+        "eye": "eye.fill", "eye-off": "eye.slash.fill", "fast-forward": "forward.fill", "file-archive": "doc.zipper",
+        "file-plus": "doc.badge.plus", "file-search": "doc.text.magnifyingglass", "file-text": "doc.text.fill", "film": "film",
+        "filter": "line.3.horizontal.decrease.circle", "folder": "folder.fill", "gauge": "speedometer", "gift": "gift.fill",
+        "globe": "globe", "grid": "square.grid.2x2.fill", "hand": "hand.raised.fill", "hard-drive": "externaldrive.fill",
+        "hash": "number", "heart": "heart.fill", "history": "clock.arrow.circlepath", "home": "house.fill", "image": "photo.fill",
+        "inbox": "tray.fill", "info": "info.circle.fill", "italic": "italic", "key": "key.fill", "key-round": "key.fill",
+        "languages": "character.bubble", "layers": "square.3.layers.3d", "library": "books.vertical.fill", "lightbulb": "lightbulb.fill",
+        "link": "link", "list": "list.bullet", "lock": "lock.fill", "lock-open": "lock.open.fill",
+        "log-out": "rectangle.portrait.and.arrow.right", "mail": "envelope.fill", "maximize": "arrow.up.left.and.arrow.down.right",
+        "megaphone": "megaphone.fill", "merge": "arrow.triangle.merge", "message-circle": "ellipsis.bubble.fill",
+        "message-square": "text.bubble.fill", "messages-square": "bubble.left.and.text.bubble.right.fill",
+        "minimize": "arrow.down.right.and.arrow.up.left", "monitor": "display", "moon": "circle.lefthalf.filled",
+        "move": "arrow.up.and.down", "music": "music.note", "package": "shippingbox.fill", "paintbrush": "paintbrush.fill",
+        "palette": "paintpalette.fill", "panel-bottom": "dock.rectangle", "paperclip": "paperclip", "pause": "pause.fill",
+        "pencil": "pencil", "picture-in-picture": "pip.fill", "pin": "pin.fill", "plane": "airplane", "play": "play.fill",
+        "playlist": "music.note.list", "playlist-plus": "text.badge.plus", "plus-square": "plus.square.fill",
+        "pointer": "cursorarrow", "puzzle": "puzzlepiece.extension.fill", "rabbit": "hare.fill",
+        "radio-tower": "dot.radiowaves.left.and.right", "repeat": "repeat", "rotate-ccw": "arrow.counterclockwise",
+        "rotate-cw": "arrow.clockwise", "rss": "list.bullet.rectangle", "scan-qr": "qrcode.viewfinder", "scan-text": "text.viewfinder",
+        "scroll": "scroll.fill", "search": "magnifyingglass", "send": "paperplane.fill", "server": "server.rack",
+        "settings": "gearshape.fill", "share": "square.and.arrow.up", "sidebar": "sidebar.left", "skip-forward": "forward.end.fill",
+        "sliders": "slider.horizontal.3", "smartphone": "iphone", "sort": "arrow.up.arrow.down", "sparkles": "sparkles",
+        "square": "square", "star": "star.fill", "subtitles": "captions.bubble.fill", "sun": "sun.max.fill", "tablet": "ipad",
+        "tag": "tag.fill", "text-cursor": "character.cursor.ibeam", "timer": "timer", "toggle": "switch.2", "trash": "trash.fill",
+        "triangle-alert": "exclamationmark.triangle.fill", "turtle": "tortoise.fill", "tv": "tv.fill", "type": "textformat",
+        "undo": "arrow.uturn.backward", "user": "person.fill", "user-check": "person.crop.circle.badge.checkmark",
+        "user-plus": "person.crop.circle.badge.plus", "user-round": "person.crop.circle.fill",
+        "user-search": "person.crop.circle.badge.questionmark", "user-x": "person.crop.circle.badge.xmark", "users": "person.2.fill",
+        "wand": "wand.and.stars", "wifi": "wifi", "zap": "bolt.fill",
+    ]
 }
 
 struct GlyphTile: View {
     @Environment(\.isFocused) private var isFocused
     @Environment(\.iconActive) private var active
+    @AppStorage(IconStyle.key) private var style = IconStyle.kubai
     let symbol: String
     var tint: Color = .secondary
     var size: CGFloat
     /// Solid and larger, for the one symbol that leads a card; the default is the softer, smaller tile symbol.
     var bold = false
     var body: some View {
-        if symbol.hasPrefix("k-") {
+        if style == .symbols, let plain = IconStyle.symbol(for: symbol) {
+            // Icon Style › System Symbols: the symbol the artwork stands for, in the row's colour, or the artwork's own
+            // where the row left the colour to it (`.primary`).
+            symbolImage(plain, tint: tint == .primary ? IconStyle.color(of: symbol) ?? tint : tint)
+        } else if symbol.hasPrefix("k-") {
             // A Kubai Icons artwork (Assets.xcassets/Kubai, rendered from kubai-icons-static): glossy and in its own colour.
             // Its file keeps a margin for the drop shadow, so it fills the tile. A row that's off (a .secondary tint) greys it.
             KubaiGlyph(name: symbol, side: size * (bold ? 1.12 : 1), active: moving && tint != .secondary)
@@ -1340,13 +1762,16 @@ struct GlyphTile: View {
                 .frame(width: size, height: size)
                 .accessibilityHidden(true)
         } else {
-            Image(systemName: symbol)
-                .font(.system(size: size * (bold ? 0.62 : 0.52), weight: bold ? .regular : .medium))
-                .symbolRenderingMode(bold ? .monochrome : .hierarchical)
-                .foregroundStyle(ink)
-                .frame(width: size, height: size)
-                .accessibilityHidden(true)
+            symbolImage(symbol, tint: tint)
         }
+    }
+    private func symbolImage(_ name: String, tint: Color) -> some View {
+        Image(systemName: name)
+            .font(.system(size: size * (bold ? 0.62 : 0.52), weight: bold ? .regular : .medium))
+            .symbolRenderingMode(bold ? .monochrome : .hierarchical)
+            .foregroundStyle(ink(tint))
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
     private var moving: Bool {
         #if DEBUG
@@ -1355,7 +1780,7 @@ struct GlyphTile: View {
         #endif
         return active
     }
-    private var ink: Color {
+    private func ink(_ tint: Color) -> Color {
         #if os(tvOS)
         isFocused ? .black : .white
         #else
@@ -1429,6 +1854,7 @@ extension CloudProvider {
         case .tianyi: "k-cloud-sun-red"
         case .pan123: "k-database-green"
         case .guangya: "k-sun-yellow"
+        case .yun139: "k-cloud-teal"
         case .baidu: "k-cloud-indigo"
         case .aliyun: "k-package-purple"
         case .xunlei: "k-zap-cyan"
@@ -1443,6 +1869,7 @@ extension CloudProvider {
         case .tianyi: .tianyi
         case .pan123: .pan123
         case .guangya: .guangya
+        case .yun139: .yun139
         case .baidu: .baidu
         case .aliyun, .xunlei: nil
         }
@@ -1485,7 +1912,7 @@ private struct AccountTile: View {
 
 /// A compact tile for something to connect: its icon, its name, and a status line that turns green with a check once
 /// it's connected. Not connected, the icon is muted and the tile carries only a hint of its colour.
-private struct ConnectTile<Icon: View>: View {
+struct ConnectTile<Icon: View>: View {
     @Environment(\.isFocused) private var isFocused
     let title: String
     let status: String
@@ -1638,6 +2065,7 @@ struct AddSourceSheet: View {
     @State private var server: AListServer?
     @State private var failure: String?
     @State private var adding = false
+    @State private var customName = ""
 
     private var links: [String] { PastedLinks.find(in: text) }
     private var canAdd: Bool { !adding && !store.importing && !links.isEmpty }
@@ -1648,6 +2076,20 @@ struct AddSourceSheet: View {
                 VStack(alignment: .leading, spacing: 18) {
                     pasteBox
                     if links.isEmpty { hint } else { found }
+                    if !links.isEmpty {
+                        // Naming the subscription at add time: it would otherwise go in as its host
+                        // name, renamable only afterwards one list at a time (#3809).
+                        TextField(L10n.text("Name (Optional)"), text: $customName)
+                            .textFieldStyle(.plain)
+                            .font(LibraryFont.body)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .padding(14)
+                            .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .overlay { RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 1) }
+                    }
                     if let failure {
                         Label(failure, systemImage: "exclamationmark.triangle").font(LibraryFont.footnote).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1684,11 +2126,10 @@ struct AddSourceSheet: View {
             #endif
             focused = text.isEmpty
         }
-        .fileImporter(isPresented: $choosesFile, allowedContentTypes: SubscriptionFile.types, allowsMultipleSelection: true) { result in
-            guard case .success(let files) = result else { return }
+        .copyingFileImporter(isPresented: $choosesFile, allowedContentTypes: SubscriptionFile.types, allowsMultipleSelection: true) { result in
             Task {
-                await store.importSubscriptionFiles(files)
-                if let error = store.importError { failure = error } else { dismiss() }
+                await store.importSubscriptionFiles(result)
+                if let error = store.importError { failure = error } else if case .success = result { dismiss() }
             }
         }
         .sheet(item: $server) { AListServerForm(server: $0, saved: {}) }
@@ -1781,10 +2222,14 @@ struct AddSourceSheet: View {
         FlowLayout(spacing: 18) {
             Button { choosesFile = true } label: { Label(L10n.text("Add from File…"), systemImage: "doc.badge.plus") }
                 .disabled(adding || store.importing)
-                .help(L10n.text("A TVBox JSON subscription, an M3U or TXT live playlist, or one Python (.py) or JavaScript (.js) spider."))
+                .help(L10n.text("A TVBox JSON subscription, an M3U or TXT live playlist, or Python (.py) and JavaScript (.js) spiders, several at once."))
                 .accessibilityIdentifier("sources.add.file")
+            // A phone on the same network pastes the address into a page this device serves (#3719).
+            NavigationLink { LANAddView() } label: { Label(L10n.text("From Another Device"), systemImage: "qrcode") }
+                .disabled(adding || store.importing)
+                .accessibilityIdentifier("sources.add.lan")
             Button { server = AListServer(name: "", address: "") } label: { Label(L10n.text("Media Server"), systemImage: "server.rack") }
-                .help(L10n.text("AList, WebDAV, Emby or fnOS, shown in Cloud Files"))
+                .help(L10n.text("AList, WebDAV, Emby, Plex or fnOS, shown in Cloud Files"))
             if store.extrasUnlocked {
                 NavigationLink { LivePluginsView() } label: {
                     Label(L10n.text("Live Plugins"), systemImage: "dot.radiowaves.left.and.right")
@@ -1806,8 +2251,9 @@ struct AddSourceSheet: View {
         Task {
             var failed: [String] = []
             var reason: String?
+            let name = pending.count == 1 ? customName.trimmingCharacters(in: .whitespacesAndNewlines) : ""
             for link in pending {
-                await store.importSubscription(address: link)
+                await store.importSubscription(address: link, name: name.isEmpty ? nil : name)
                 if let error = store.importError { failed.append(link); reason = error }
             }
             adding = false
@@ -1929,6 +2375,10 @@ struct TVAddSourcePage: View {
         let empty = store.subscriptionAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         TVSettingsSubpage(symbol: "plus.square.on.square", title: L10n.text("Add a Source"),
                           subtitle: L10n.text("TVBox JSON, M3U or TXT playlists, AList, Venera comics, Legado books, LX Music and AngelLive plugins.")) {
+            // Paste the address on a phone instead of typing it with the remote (#3719).
+            TVSettingsSection(footer: L10n.text("Scan the code with your phone's camera, or open the address in a browser on a device on the same network.")) {
+                TVSettingsLink(title: L10n.text("Add from Another Device")) { LANAddView() }
+            }
             TVSettingsSection(title: L10n.text("Address"), footer: store.importError ?? L10n.text("Type with the remote, or with your iPhone's keyboard when it offers to help.")) {
                 TVSettingsField(title: L10n.text("Subscription URL (TVBox JSON, M3U or TXT)"), text: $store.subscriptionAddress)
                 TVSettingsField(title: L10n.text("Name (optional)"), text: $store.subscriptionName)
@@ -1955,5 +2405,85 @@ extension SubscriptionExtra {
         case .lxSource: "k-music-pink"
         case .livePlugin: "k-puzzle-purple"
         }
+    }
+}
+
+/// Keeps a scroll view where it was scrolled to while its content reloads (#3638). `ScrollPosition` is iOS 18, tvOS 18
+/// and macOS 15; on iOS and tvOS 17 the page rebuilds at the top, as before.
+#if os(iOS)
+private extension View {
+    func tabBarClearance() -> some View { modifier(TabBarClearance()) }
+}
+
+/// Room below a page's scrolled content for the part of the tab bar its scroll view leaves the content under (#4410). On
+/// an iPhone on iOS 18 the last tile of Sources, pushed in More, stayed about 48 points under the classic tab bar however
+/// far it was scrolled: the scroll view's bottom inset held the home indicator but not the bar. Measured, not a fixed
+/// height, so where the scroll view already clears the bar (every case seen on the simulators) nothing changes. iOS 26's
+/// floating bar is left to the system: it shrinks while scrolling, and its pages are inset for it.
+private struct TabBarClearance: ViewModifier {
+    @State private var missing: CGFloat = 0
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content
+        } else {
+            content.background { TabBarOverlap(missing: $missing) }.padding(.bottom, missing)
+        }
+    }
+}
+
+/// Measures, from inside a scroll view's content, how far the end of the content would still sit under a shown tab bar
+/// once scrolled all the way: the scroll view's own bottom inset (safe area, keyboard), not counting margins it was
+/// given, against the bar's top edge.
+private struct TabBarOverlap: UIViewRepresentable {
+    @Binding var missing: CGFloat
+
+    func makeUIView(context: Context) -> Probe { Probe() }
+    func updateUIView(_ probe: Probe, context: Context) {
+        probe.report = { value in if abs(value - missing) > 0.5 { missing = value } }
+        probe.setNeedsLayout()
+    }
+
+    final class Probe: UIView {
+        var report: (CGFloat) -> Void = { _ in }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func layoutSubviews() { super.layoutSubviews(); measure() }
+        override func safeAreaInsetsDidChange() { super.safeAreaInsetsDidChange(); measure() }
+        override func didMoveToWindow() { super.didMoveToWindow(); measure() }
+
+        private func measure() {
+            guard let window else { return }
+            let value = Self.overlap(of: self, in: window)
+            // Not while SwiftUI is updating the view this reports to.
+            DispatchQueue.main.async { [weak self] in self?.report(value) }
+        }
+
+        private static func overlap(of probe: UIView, in window: UIWindow) -> CGFloat {
+            guard let scroll = sequence(first: probe, next: \.superview).dropFirst().first(where: { $0 is UIScrollView }) as? UIScrollView,
+                  let bar = sequence(first: probe as UIResponder, next: \.next).lazy.compactMap({ $0 as? UIViewController }).first?.tabBarController?.tabBar,
+                  !bar.isHidden, bar.alpha > 0.01, bar.window === window else { return 0 }
+            let barTop = bar.convert(bar.bounds, to: window).minY
+            let shownBottom = scroll.convert(scroll.bounds, to: window).maxY - (scroll.adjustedContentInset.bottom - scroll.contentInset.bottom)
+            return max(0, (shownBottom - barTop).rounded())
+        }
+    }
+}
+#endif
+
+private struct KeepsScrollPosition: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18, macOS 15, tvOS 18, *) { content.modifier(Kept()) } else { content }
+    }
+
+    @available(iOS 18, macOS 15, tvOS 18, *)
+    private struct Kept: ViewModifier {
+        @State private var position = ScrollPosition()
+        func body(content: Content) -> some View { content.scrollPosition($position) }
     }
 }

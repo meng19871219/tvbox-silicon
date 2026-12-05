@@ -544,8 +544,20 @@ struct ExternalSubtitleMenu: View {
                 }
             }
         }
-        if AssistantSubtitles.isAvailable, let renderer = subtitles.renderer(in: slot), renderer.canTranslate {
-            AssistantSubtitleToggle(renderer: renderer)
+        if AssistantSubtitles.isAvailable {
+            if let renderer = subtitles.renderer(in: slot), renderer.canTranslate {
+                AssistantSubtitleToggle(subtitles: subtitles, renderer: renderer)
+            } else {
+                // Shown, off, with what it needs, so it can be found before a subtitle is on (#3945).
+                Section {
+                    let engine = SubtitleTranslationEngine.current ?? .assistant
+                    Toggle(isOn: .constant(false)) { Label(engine.toggleTitle, systemImage: engine == .onDevice ? "translate" : "sparkles") }
+                        .disabled(true)
+                    Text(L10n.text(hasEmbeddedSelection
+                                   ? "Subtitles the video draws itself can't be translated. Search online or add a subtitle file."
+                                   : "Turn on a subtitle to translate it."))
+                }
+            }
         }
         Section {
             Button(L10n.text("Search Online…"), action: searchOnline)
@@ -581,18 +593,36 @@ struct ExternalSubtitleMenu: View {
     }
 }
 
-/// Translate with Assistant for the file or track a slot draws, with what the translation is doing under it.
+/// Translate on Device or with Assistant for the file or track a slot draws, with what the translation is doing under
+/// it, and the engine to use where both can.
 struct AssistantSubtitleToggle: View {
+    let subtitles: ExternalSubtitles
     let renderer: SubtitleCues
     var body: some View {
+        let engine = SubtitleTranslationEngine.current ?? .assistant
         Section {
             Toggle(isOn: Binding(get: { renderer.translates }, set: { renderer.setTranslates($0) })) {
-                Label(L10n.text("Translate with Assistant"), systemImage: "sparkles")
+                Label(engine.toggleTitle, systemImage: engine == .onDevice ? "translate" : "sparkles")
             }
+            .accessibilityIdentifier("player.subtitles.translate")
             if renderer.translates, let status = AssistantSubtitles.status(renderer.translationState) {
                 Text(status)
             }
+            if SubtitleTranslationEngine.onDeviceAvailable, SubtitleTranslationEngine.assistantAvailable {
+                Menu(L10n.text("Translation Engine")) {
+                    Picker(L10n.text("Translation Engine"), selection: Binding(get: { engine }, set: choose)) {
+                        ForEach(SubtitleTranslationEngine.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                }
+            }
         }
+    }
+
+    /// Both subtitles go on translating with the engine chosen.
+    private func choose(_ engine: SubtitleTranslationEngine) {
+        SubtitleTranslationEngine.choose(engine)
+        for slot in [ExternalSubtitles.Slot.primary, .secondary] { subtitles.renderer(in: slot)?.restartTranslation() }
     }
 }
 

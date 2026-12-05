@@ -75,6 +75,37 @@ import Testing
         #expect(call.contains("target=%5B%22/%E9%9F%B3%E4%B9%90/%E6%AD%8C.flac%22%5D"))
     }
 
+    /// An SVIP account downloads originals at full speed, so its 4K videos play as themselves, not as the 1080p
+    /// copy (#4382). Membership is asked once; other accounts, and files the app can't play itself, keep the copy.
+    @Test func anSVIPAccountPlaysTheOriginal() async throws {
+        BaiduStub.reset()
+        let svip = drive("BDUSS=ok; svip=1")
+        let url = try await svip.stream("/电影/a.2160p.mkv", name: "a.2160p.mkv")
+        #expect(!url.absoluteString.contains("/api/streaming"))
+        #expect(BaiduStub.calls.contains { $0.contains("/api/filemetas?") })
+        #expect(!BaiduStub.calls.contains { $0.contains("/api/streaming") })
+        _ = try await svip.stream("/电影/b.mp4", name: "b.mp4")
+        #expect(BaiduStub.calls.filter { $0.contains("/api/loginStatus?") }.count == 1)
+
+        // A container the app can't open itself still plays as Baidu's copy.
+        BaiduStub.reset()
+        _ = try await svip.stream("/电影/c.3gp", name: "c.3gp")
+        #expect(BaiduStub.calls.contains { $0.contains("/api/streaming") } && !BaiduStub.calls.contains { $0.contains("/api/filemetas?") })
+
+        BaiduStub.reset()
+        let free = drive()
+        let copy = try await free.stream("/电影/a.2160p.mkv", name: "a.2160p.mkv")
+        let freeIsSVIP = await free.isSVIP()
+        #expect(copy.absoluteString.contains("/api/streaming") && !freeIsSVIP)
+        #expect(!BaiduStub.calls.contains { $0.contains("/api/filemetas?") })
+
+        // An answer that gives only `vip_type` 2 counts as SVIP too.
+        BaiduStub.reset()
+        let typed = drive("BDUSS=ok; viptype=2")
+        let original = try await typed.stream("/电影/a.2160p.mkv", name: "a.2160p.mkv")
+        #expect(!original.absoluteString.contains("/api/streaming") && BaiduStub.calls.contains { $0.contains("/api/filemetas?") })
+    }
+
     @Test func cloudFilesKnowsBaidu() throws {
         #expect(CloudFilesDrive.baidu.key == "baidu" && CloudFilesDrive.baidu.root == "/")
         #expect(CloudFiles.drive(key: "baidu") == .baidu)
@@ -92,6 +123,22 @@ import Testing
     }
 
     /// A share page's 302 sets the cookie the next hop needs. Following it must carry the new jar (#2811 follow-up).
+    /// After minutes in the background the drive said "not signed in" until the app restarted (#3200): a cookie it set
+    /// during the run had gone stale. The saved sign-in, as a relaunch starts from, is tried once before giving up.
+    @Test func aCookieThisRunPickedUpThatTheDriveTurnsDownIsDropped() async throws {
+        BaiduStub.reset()
+        let baidu = drive()
+        _ = try await baidu.list("/stale")
+        let url = try await baidu.playlist("/电视剧/第1集 a+b.mkv")
+        #expect(url.absoluteString.contains("type=M3U8_AUTO_720"))
+        let cookies = BaiduStub.cookies
+        #expect(cookies.dropFirst().first?.contains("PANPSC=stale") == true)
+        #expect(cookies.last == Self.signedIn)
+        // Folders list again too.
+        _ = try await baidu.list("/stale")
+        #expect(try await baidu.list("/电视剧").count == 2)
+    }
+
     @Test func aRedirectCarriesTheCookieItJustSet() async throws {
         BaiduRedirectStub.reset(.once)
         let files = try await BaiduFiles(session: BaiduRedirectStub.session, account: { Self.signedIn }).list("/电视剧")
@@ -149,11 +196,19 @@ final class BaiduStub: URLProtocol, @unchecked Sendable {
         Self.lock.withLock { Self.log.append((url.absoluteString, cookie)) }
         let query = url.query(percentEncoded: true) ?? ""
         var body: Data
-        if !cookie.hasPrefix("BDUSS=ok") {
+        if !cookie.hasPrefix("BDUSS=ok") || cookie.contains("PANPSC=stale") {
             body = Self.json(["errno": -6, "request_id": 1])
         } else {
             switch url.path() {
             case "/api/list": body = Self.json(["errno": 0, "guid_info": "", "list": Self.rows, "request_id": 1, "guid": 0])
+            case "/api/loginStatus":
+                let svip = cookie.contains("svip=1") ? 1 : 0
+                if cookie.contains("viptype=2") {
+                    // Only the membership type, as Baidu's open API names it: 2 is SVIP.
+                    body = Self.json(["errno": 0, "request_id": 1, "login_info": ["uk": 1, "username": "u", "vip_type": "2"]])
+                } else {
+                    body = Self.json(["errno": 0, "request_id": 1, "login_info": ["uk": 1, "username": "u", "is_vip": 0, "is_svip": svip, "vip_type": svip == 1 ? "21" : "0"]])
+                }
             case "/api/search": body = Self.json(["errno": 0, "request_id": 1, "list": Self.rows, "has_more": 1])
             case "/api/filemetas":
                 body = Self.json(["errno": 0, "request_id": 1, "info": [["category": 2, "fs_id": 9, "isdir": 0, "path": "/音乐/歌.flac",
@@ -169,7 +224,9 @@ final class BaiduStub: URLProtocol, @unchecked Sendable {
             default: body = Self.json(["errno": 2])
             }
         }
-        client.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [:])!, cacheStoragePolicy: .notAllowed)
+        // A cookie that the drive turns down later in the run.
+        let fields = url.path() == "/api/list" && query.contains("dir=/stale") ? ["Set-Cookie": "PANPSC=stale; path=/; domain=.baidu.com"] : [:]
+        client.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: fields)!, cacheStoragePolicy: .notAllowed)
         client.urlProtocol(self, didLoad: body)
         client.urlProtocolDidFinishLoading(self)
     }

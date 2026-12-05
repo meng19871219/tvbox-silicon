@@ -7,6 +7,7 @@ import TVCore
 /// lyrics the panel says so in the same space, so nothing around it moves.
 struct MusicNowPlayingLyrics: View {
     @Environment(Store.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(MusicLyricsStyle.fontSizeKey) private var fontScale = MusicLyricsStyle.standardScale
     @State private var scrolled: Int?
     var showsTranslation = true
@@ -29,19 +30,19 @@ struct MusicNowPlayingLyrics: View {
                     ForEach(Array(lyrics.lines.enumerated()), id: \.offset) { index, line in
                         let faded = lyrics.synced && index != music.currentLyric
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(line.text.isEmpty ? "♪" : line.text).font(.system(size: size, weight: .bold))
+                            MusicLyricText(line: line, fontSize: size, active: !faded, synced: lyrics.synced, color: .white, music: music)
                             if showsTranslation, let translation = line.translation {
                                 Text(translation).font(.system(size: translationSize, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(faded ? 0.32 : 1))
                             }
                         }
-                        .foregroundStyle(.white.opacity(faded ? 0.32 : 1))
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .animation(.easeOut(duration: 0.3), value: faded)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: faded)
                         .contentShape(.rect)
                         .onTapGesture { if lyrics.synced { music.seek(toLyric: line) } }
                         .id(index)
                     }
-                    Text(L10n.text("Lyrics from %@", lyrics.platform.name)).font(.caption).foregroundStyle(.secondary).padding(.top, 8)
+                    Text(L10n.text("Lyrics from %@", lyrics.sourceName ?? lyrics.platform.name)).font(.caption).foregroundStyle(.secondary).padding(.top, 8)
                 }
                 .scrollTargetLayout()
                 .padding(.vertical, 28)
@@ -56,7 +57,7 @@ struct MusicNowPlayingLyrics: View {
             .task { try? await Task.sleep(for: .milliseconds(60)); scrolled = music.currentLyric }
             .onChange(of: music.currentLyric) { _, index in
                 guard let index else { return }
-                withAnimation(.smooth(duration: 0.5)) { scrolled = index }
+                withAnimation(reduceMotion ? nil : .smooth(duration: 0.5)) { scrolled = index }
             }
         } else if music.lyricsLoading || music.busy {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -85,7 +86,8 @@ struct MusicUpNext: View {
         }
     }
 
-    /// "Up Next" with its count and Shuffle and Repeat beside it, as in Music (#1281). Repeat One applies even to a single song.
+    /// "Up Next" with its count and Shuffle and Repeat beside it, as in Music (#1281). Repeat One applies even to a single song;
+    /// an audiobook's chapters don't repeat (#3907).
     private func header(_ music: MusicPlaybackSession, upcoming: Int) -> some View {
     HStack(spacing: 10) {
         Text(L10n.text("Up Next")).font(.headline)
@@ -94,7 +96,8 @@ struct MusicUpNext: View {
         Spacer()
         mode("shuffle", label: L10n.text("Shuffle"), on: music.shuffled) { music.toggleShuffle() }
             .disabled((music.queue?.tracks.count ?? 0) < 2)
-        mode(music.repeatMode.symbol, label: music.repeatMode.label, on: music.repeatMode != .off) { music.cycleRepeat() }
+        mode(music.activeRepeat.symbol, label: music.activeRepeat.label, on: music.activeRepeat != .off) { music.cycleRepeat() }
+            .disabled(!music.offersRepeat)
     }
     .padding(.top, 12).padding(.bottom, 6)
 }

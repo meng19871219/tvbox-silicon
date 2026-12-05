@@ -4,9 +4,13 @@ macOS runs one sandboxed process per source: `host.py --serve request.json` load
 `ready.json`, then reads one JSON command per stdin line and writes `responses/<id>.json`. Without
 `--serve` it answers `params` once on stdout. iOS and tvOS embed the interpreter and import this module
 instead: `handle(json)` answers one request for any of the app's Python sources (ApplePython.c).
-Spider `localProxy` responses are served from a loopback HTTP server for playback.
+Spider `localProxy` (or FongMi's newer `proxy`) responses are served from a loopback HTTP server for playback.
 """
+import base64
+import datetime
+import http.client
 import inspect
+import io
 import json
 import os
 import re
@@ -73,22 +77,154 @@ def recorded_failure():
     return last_failure if _shared else getattr(_thread, 'failure', None)
 
 
+# iOS and tvOS: the HTTP proxy set in Settings > Wi-Fi, {host, port, exceptions} from EmbeddedPythonHost on every
+# request. CPython reads the system proxy only on macOS (_scproxy), so without it requests went direct and failed
+# ("HTTP 0") on networks that reach a site only through that proxy. A VPN-style proxy app needs nothing: iOS routes
+# Python's sockets through it. Loopback, LAN and the proxy's exceptions stay direct, like EmbeddedNodeHost's agents.
+system_proxy = None
+_DIRECT = re.compile(r'^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|::1$|fe80:)')
+
+
+def use_system_proxy(value):
+    global system_proxy
+    try:
+        host, port = str(value['host']), int(value['port'])
+    except (KeyError, TypeError, ValueError):
+        system_proxy = None
+        return
+    exceptions = tuple(str(rule).lower() for rule in value.get('exceptions') or ())
+    system_proxy = ('http://' + ('[' + host + ']' if ':' in host else host) + ':' + str(port), exceptions) if host else None
+
+
+def with_system_proxy(url, proxies):
+    """A request's proxies: the spider's own for the URL's scheme, else the system proxy unless the host is direct."""
+    if not system_proxy:
+        return proxies
+    parts = urlsplit(url)
+    host = (parts.hostname or '').lower()
+    if not host or (proxies or {}).get(parts.scheme) or (proxies or {}).get('all') or host == 'localhost' \
+            or host.endswith('.local') or _DIRECT.match(host) \
+            or any(host.endswith(rule[1:]) if rule.startswith('*.') else host == rule for rule in system_proxy[1]):
+        return proxies
+    return {**(proxies or {}), parts.scheme: system_proxy[0]}
+
+
+# Cloudflare's check ("Just a moment...") on iPhone, iPad and Mac. The app passes it in a web view, which earns a
+# cf_clearance cookie; Cloudflare takes that cookie only with the browser's User-Agent and from Apple's network stack,
+# never from Python's OpenSSL. So a host that answered with the check is fetched through the app from then on
+# (Sources/TVCore/CloudflareRelay.swift), and the spider gets the page as if requests had fetched it. Apple TV has no
+# web view: there the check page reaches the spider as before.
+clearance_relay = None
+_relayed_hosts = set()
+_relay_client = requests.Session()
+_relay_client.trust_env = False  # loopback: never through a proxy
+
+
+def use_clearance_relay(value):
+    global clearance_relay
+    try:
+        clearance_relay = 'http://127.0.0.1:%d/%s/fetch' % (int(value['port']), str(value['token']))
+    except (KeyError, TypeError, ValueError):
+        clearance_relay = None
+
+
+def is_challenge(response):
+    """Cloudflare's check page, or its block page for clients it takes for bots (Apple's network stack often passes)."""
+    if response.status_code not in (403, 429, 503):
+        return False
+    if response.headers.get('cf-mitigated', '').lower() == 'challenge':
+        return True
+    if 'cloudflare' not in response.headers.get('Server', '').lower() \
+            or 'html' not in response.headers.get('Content-Type', '').lower():
+        return False
+    try:
+        head = response.content[:65536]
+    except Exception:
+        return False
+    return b'challenge-platform' in head or b'_cf_chl_opt' in head or b'Attention Required! | Cloudflare' in head
+
+
+def relayed(session, prepared, options, scope):
+    """`prepared` fetched by the app, as a requests Response; None when the app can't fetch it."""
+    body = prepared.body
+    if body is not None and not isinstance(body, (bytes, bytearray, str)):
+        return None  # a streamed upload
+    if isinstance(body, str):
+        body = body.encode('utf-8')
+    timeout = options.get('timeout')
+    timeout = timeout[-1] if isinstance(timeout, tuple) else timeout
+    payload = {'method': prepared.method, 'url': prepared.url,
+               'headers': [[str(name), str(value)] for name, value in prepared.headers.items()],
+               'body': base64.b64encode(bytes(body)).decode('ascii') if body else None,
+               'redirect': options.get('allow_redirects', True) is not False,
+               'timeout': timeout if isinstance(timeout, (int, float)) else 20}
+    request = requests.Request('POST', clearance_relay, data=json.dumps(payload).encode('utf-8'),
+                               headers={'Content-Type': 'application/json'}).prepare()
+    # The app may wait for the viewer to finish the check, for up to 55 s.
+    limit = (5, scope.timeout(130) if scope else 130)
+    try:
+        answer = (scope.run(_send, _relay_client, request, timeout=limit) if scope
+                  else _send(_relay_client, request, timeout=limit)).json()
+    except (requests.RequestException, ValueError) as error:
+        log('PY_RELAY_FAILED', error)
+        return None
+    if not isinstance(answer, dict) or 'status' not in answer:
+        log('PY_RELAY_FAILED', answer.get('error') if isinstance(answer, dict) else answer)
+        return None
+    response = requests.Response()
+    response.status_code = int(answer['status'])
+    response.reason = http.client.responses.get(response.status_code, '')
+    response.headers = requests.structures.CaseInsensitiveDict((name, value) for name, value in answer.get('headers') or ())
+    response._content = base64.b64decode(answer.get('body') or '')
+    response._content_consumed = True
+    response.raw = io.BytesIO(response._content)
+    response.url = answer.get('url') or prepared.url
+    response.request = prepared
+    response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+    response.elapsed = datetime.timedelta(0)
+    keeps = not isinstance(getattr(session.cookies, '_policy', None), base._NoCookies)
+    for item in answer.get('cookies') or ():
+        cookie = requests.cookies.create_cookie(item['name'], item['value'], domain=item.get('domain') or '',
+                                                path=item.get('path') or '/')
+        response.cookies.set_cookie(cookie)
+        if keeps:
+            session.cookies.set_cookie(cookie)
+    return response
+
+
 def send(session, prepared, **options):
-    """Record the last upstream failure, and bound waits."""
-    host = urlsplit(prepared.url).netloc
+    """Record the last upstream failure, bound waits, use the system proxy, and get past Cloudflare's check."""
+    parts = urlsplit(prepared.url)
+    host = parts.netloc
+    if system_proxy:
+        options['proxies'] = with_system_proxy(prepared.url, options.get('proxies'))
     # In an embedded request, the call also ends when the app gives up on the request (cancellation.py).
     scope = cancellation.current()
     if scope:
         options['timeout'] = scope.timeout(options.get('timeout'))
     elif options.get('timeout') is None:
         options['timeout'] = 20
+    hostname = (parts.hostname or '').lower()
+    if clearance_relay and hostname in _relayed_hosts:
+        response = relayed(session, prepared, options, scope)
+        if response is not None:
+            return checked(host, parts.path, response, 'PY_HTTP_RELAY')
     try:
         response = scope.run(_send, session, prepared, **options) if scope else _send(session, prepared, **options)
     except requests.RequestException as error:
         record_failure(RemoteFailure(host, 0, f'Network request failed: {error}'))
         log('PY_HTTP_FAILED', host, error)
         raise
-    log('PY_HTTP', host + urlsplit(prepared.url).path, response.status_code)
+    if clearance_relay and is_challenge(response):
+        answer = relayed(session, prepared, options, scope)
+        if answer is not None and not is_challenge(answer):
+            _relayed_hosts.add(hostname)
+            return checked(host, parts.path, answer, 'PY_HTTP_RELAY')
+    return checked(host, parts.path, response, 'PY_HTTP')
+
+
+def checked(host, path, response, label):
+    log(label, host + path, response.status_code)
     if response.status_code >= 400:
         record_failure(RemoteFailure(host, response.status_code, f'The source {host} returned HTTP {response.status_code}'))
     elif (failure := recorded_failure()) and failure.host == host:
@@ -238,7 +374,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def send_spider_headers(self, headers):
         for key, value in headers.items():
             if key.lower() not in ('content-length', 'transfer-encoding', 'connection', 'content-type', 'content-range', 'accept-ranges'):
-                self.send_header(key, str(value))
+                for item in value if isinstance(value, list) else [value]:  # net.stream's headers list repeated ones
+                    self.send_header(key, str(item))
 
     def stream(self, status, mime, headers, body, include_body):
         """Sends a body that isn't bytes as it arrives: with the upstream's length when that is the length of what
@@ -321,6 +458,8 @@ class Session:
         self.runtime = base._Runtime()
         self.runtime.cache_file = os.path.join(self.profile, 'cache.json')
         self.runtime.load_module = self.load_dependency
+        self.runtime.site_key = str(request.get('key') or '')
+        self.modules = {}  # this source's loadModule/getDependence modules
         if process_wide:
             base._runtime = self.runtime  # also for spiders the host never sees created
         self.server = None
@@ -333,9 +472,13 @@ class Session:
             raise
 
     def load_dependency(self, name):
-        """`Spider.loadModule(name)`: a sibling `<name>.py` of the spider, cached in the profile."""
-        if name in sys.modules:
-            return sys.modules[name]
+        """`Spider.loadModule(name)`: a sibling `<name>.py` of the spider, cached in the profile. Each source loads its own:
+        one interpreter runs many sources on iOS and tvOS."""
+        module = self.modules.get(name)
+        if module is not None:
+            return module
+        if name in sys.modules and not hasattr(sys.modules[name], '__tvbox_source__'):
+            return sys.modules[name]  # a bundled library
         if not re.fullmatch(r'[\w.-]{1,80}', name):
             raise ValueError('Invalid module name: ' + name)
         folder = os.path.join(self.profile, 'modules')
@@ -347,7 +490,9 @@ class Session:
             response.raise_for_status()
             with open(path, 'wb') as stream:
                 stream.write(response.content)
-        return load_source(name, path)
+        module = self.modules[name] = load_source(name, path)
+        module.__tvbox_source__ = self.request['api']
+        return module
 
     def start_proxy(self):
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), type('SourceProxyHandler', (ProxyHandler,), {'session': self}))
@@ -368,6 +513,12 @@ class Session:
             spider_class = type(spider_class.__name__, (spider_class, base.Spider), {'__module__': spider_class.__module__})
         instance = spider_class()
         instance._tvbox_runtime = self.runtime
+        # FongMi's runtime names the site and its runtime before init(); spiders must not depend on the runtime's insides.
+        # An older spider's own siteKey or runtime stays.
+        if 'siteKey' not in vars(instance) and all('siteKey' not in vars(cls) for cls in type(instance).__mro__ if cls is not base.Spider):
+            instance.siteKey = self.runtime.site_key
+        if not hasattr(instance, 'runtime'):
+            instance.runtime = self.runtime
         extension = request.get('ext') or ''
         if not extension:
             extension = dict(parse_qsl(urlsplit(request['api']).query)).get('extend', '')
@@ -435,6 +586,9 @@ class Session:
             self.spider.destroy()
         except Exception as error:
             log('PY_DESTROY_FAILED', error)
+        net = self.spider.__dict__.get('_net')
+        if net is not None:
+            net.close()
         if self.server:
             self.server.shutdown()
             self.server.server_close()
@@ -467,6 +621,8 @@ def handle(text):
             return '{}'
         if request.get('command'):
             return '{}'
+        use_system_proxy(request.get('proxy'))
+        use_clearance_relay(request.get('cloudflare'))
         try:
             timeout = min(140, max(.05, float(request.get('timeoutSeconds', 140))))
         except (TypeError, ValueError):
@@ -525,6 +681,7 @@ def main(arguments):
     serving = arguments[:1] == ['--serve']
     with open(arguments[1 if serving else 0], encoding='utf-8') as stream:
         request = json.load(stream)
+    use_clearance_relay(request.get('cloudflare'))
     cache = request['cache']
     try:
         os.makedirs(cache, exist_ok=True)

@@ -31,7 +31,14 @@ actor DiscoverPainter {
         // The rails use w500; the full-width cover needs enough pixels for the phone's display.
         let url = ["images.tmdb.org", "image.tmdb.org"].contains(source.host ?? "")
             ? URL(string: source.absoluteString.replacingOccurrences(of: "/w500/", with: "/w1280/").replacingOccurrences(of: "/w780/", with: "/w1280/")) ?? source : source
-        let task = Task { await self.render(url, headers: headers, soft: soft) }
+        let task = Task {
+            #if DEBUG
+            // QA: hold covers back to see the heroes' loading dots (-qaHeroCoverDelay <seconds>).
+            let qaDelay = UserDefaults.standard.double(forKey: "qaHeroCoverDelay")
+            if qaDelay > 0 { try? await Task.sleep(for: .seconds(qaDelay)) }
+            #endif
+            return await self.render(url, headers: headers, soft: soft)
+        }
         pending[key] = task
         let result = await task.value
         pending[key] = nil
@@ -46,7 +53,7 @@ actor DiscoverPainter {
     private func render(_ url: URL, headers: [String: String], soft: Bool) async -> DiscoverPaint? {
         var request = URLRequest(url: url)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await MetadataProxy.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -123,7 +130,8 @@ actor DiscoverPainter {
     /// Core Image's Gaussian blur, on the CPU: a copy small enough to be quick, blurred with four box passes (as good as a
     /// Gaussian at this size), which the full-size draw then enlarges smoothly. Without the blur, a copy that small
     /// enlarged into visible squares. `sigma` is a fraction of the width, like the Core Image radius above.
-    private static func blurred(_ image: CGImage, sigma: Double, space: CGColorSpace) -> CGImage? {
+    /// At most 192 pixels wide; also the fill behind a portrait cover on a landscape card (`PosterImage.whole`).
+    static func blurred(_ image: CGImage, sigma: Double, space: CGColorSpace) -> CGImage? {
         let width = min(image.width, 192)
         let height = max(1, Int((Double(image.height) * Double(width) / Double(image.width)).rounded()))
         let rowBytes = width * 4
@@ -187,6 +195,13 @@ struct DiscoverBackdrop: View {
     let scrollY: CGFloat
     let trailer: TMDBMatch.Trailer?
     let playsTrailer: Bool
+    /// With no hero poster, the theme's canvas in the page's appearance, as on the other tabs, instead of the plain
+    /// near-black one (#4291).
+    var plainFollowsScheme = false
+    @Environment(\.colorScheme) private var scheme
+    /// The hero's own cover on Watch Now and Discover: dots while it loads and Halftone grow as it comes (HeroCover.swift).
+    var heroCover = false
+    var coverFailed = false
     @State private var videoReady = false
     /// Mac: the floating sidebar's width, which the split view reports as a leading inset.
     @State private var leadingInset: CGFloat = 0
@@ -199,7 +214,8 @@ struct DiscoverBackdrop: View {
         ZStack(alignment: .top) {
             Color(red: 0.018, green: 0.028, blue: 0.035)
             ZStack {
-                if let paint {
+                HeroCoverStage(paint: paint, failed: coverFailed, box: CGSize(width: width, height: heroHeight),
+                               visible: scrollY < heroHeight, ground: Color(red: 0.018, green: 0.028, blue: 0.035), enabled: heroCover) { paint in
                     Image(decorative: paint.image, scale: 1).resizable().scaledToFill()
                         .frame(width: width, height: heroHeight).clipped()
                 }
@@ -216,8 +232,13 @@ struct DiscoverBackdrop: View {
         #else
         let artWidth = max(width, bleedWidth)
         ZStack(alignment: .top) {
-            (paint?.color ?? Color(white: 0.06))
-            if let paint {
+            Group {
+                if let color = paint?.color { color }
+                else if plainFollowsScheme { ThemeCanvas(palette: ColorThemes.shared.current.palette, dark: scheme == .dark) }
+                else { Color(white: 0.06) }
+            }
+            HeroCoverStage(paint: paint, failed: coverFailed, box: CGSize(width: width, height: heroHeight),
+                           visible: scrollY < heroHeight, drift: -max(0, scrollY) * 0.78, enabled: heroCover) { paint in
                 // The page's width for layout, the whole bleed for the art: in an overlay, so the wider art doesn't
                 // widen the page under the side bars.
                 Color.clear.frame(width: width, height: heroHeight).overlay(alignment: .top) {
@@ -228,9 +249,12 @@ struct DiscoverBackdrop: View {
                         .opacity(max(0, 1 - max(0, scrollY - heroHeight * 0.45) / (heroHeight * 0.55)))
                         .opacity(videoReady ? 0 : 1)
                         .frame(width: artWidth, height: heroHeight, alignment: .top).clipped()
-                        .mask {
-                            LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.72),
-                                                   .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom)
+                        // The foot fades into the colour under it. Drawn over in that colour, not masked: a mask over art
+                        // that moves with the scroll was rendered offscreen again on every frame (#3412). The same
+                        // picture: the art shows through the gradient as it did through the mask.
+                        .overlay {
+                            LinearGradient(stops: [.init(color: paint.color.opacity(0), location: 0.72), .init(color: paint.color, location: 1)],
+                                           startPoint: .top, endPoint: .bottom)
                         }
                 }
             }

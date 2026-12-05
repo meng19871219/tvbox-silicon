@@ -6,24 +6,56 @@ public struct MusicLyricLine: Hashable, Codable, Sendable {
     /// Empty for an instrumental gap.
     public var text: String
     public var translation: String?
+    /// Explicit end of a TTML/YRC line; absent in legacy LRC downloads.
+    public var endTime: Double?
+    /// Sung syllables/words, including their original spacing. Nil for line-only lyrics.
+    public var words: [MusicLyricWord]?
 }
 
-/// A song's lyrics, timed when the catalog has an LRC file, with a translation per line when it has one.
+public struct MusicLyricWord: Hashable, Codable, Sendable {
+    public var time: Double
+    public var endTime: Double
+    public var text: String
+
+    /// Calculated from the media clock, so pausing, seeking and lyric offsets need no animation reset.
+    public func progress(at position: Double) -> Double {
+        guard position.isFinite, time.isFinite, endTime.isFinite, endTime > time else { return 0 }
+        return max(0, min(1, (position - time) / (endTime - time)))
+    }
+}
+
+/// A song's lyrics, with line or word timing and an optional translation per line.
 public struct MusicLyrics: Hashable, Codable, Sendable {
     public var lines: [MusicLyricLine]
     public var synced: Bool
     /// Where they came from; timing fits that catalog's recording.
     public var platform: MusicPlatform
+    /// A locally imported file's name, instead of attributing it to a music catalog.
+    public var sourceName: String?
 
     /// The line being sung at `time`: the last line starting at or before it.
     public func index(at time: Double) -> Int? {
-        guard synced, let first = lines.first, time >= first.time else { return nil }
+        guard time.isFinite, synced, let first = lines.first, time >= first.time else { return nil }
         var low = 0, high = lines.count - 1
         while low < high {
             let mid = (low + high + 1) / 2
             if lines[mid].time <= time { low = mid } else { high = mid - 1 }
         }
+        if let end = lines[low].endTime, time >= end {
+            // A duet/background phrase may finish before the preceding voice does.
+            if let singing = lines.indices.prefix(low).reversed().first(where: { lines[$0].endTime.map { time < $0 } ?? false }) {
+                return singing
+            }
+            // In a gap the line sung last stays current until the next one starts, as an LRC line does,
+            // so the lyrics don't all fade and the player's lyric line doesn't disappear between lines.
+            return lines.indices.prefix(low + 1).max { (lines[$0].endTime ?? 0) <= (lines[$1].endTime ?? 0) } ?? low
+        }
         return low
+    }
+
+    /// The lyric text without LRC timestamps or per-line translations.
+    public var plainText: String {
+        lines.map(\.text).joined(separator: "\n")
     }
 
     private static let stamp = try! NSRegularExpression(pattern: "\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]")
@@ -32,6 +64,10 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
     /// Parses LRC text: one or more `[mm:ss.xx]` stamps per line, an `[offset:ms]` tag, metadata
     /// tags skipped. Text without stamps becomes unsynced lyrics. Nil when there are no words.
     public static func parse(_ lrc: String, translation: String? = nil, platform: MusicPlatform) -> MusicLyrics? {
+        let trimmed = lrc.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+        if trimmed.hasPrefix("<") {
+            return parseTTML(trimmed, platform: platform)?.addingTranslation(translation)
+        }
         let (timed, plain, offset) = lines(of: lrc)
         if timed.isEmpty {
             let text = plain.filter { !$0.isEmpty }
@@ -99,6 +135,84 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
     }
 }
 
+/// Lyrics in the Chinese script the app is read in (#3838): QQ and NetEase list most Chinese lyrics in Simplified
+/// characters and some (Cantonese and Taiwanese releases) in Traditional, whatever the listener reads.
+extension MusicLyrics {
+    /// The viewer's choice of script for Chinese lyrics (#3987), a `NovelScript` raw value. `.original` (Automatic)
+    /// follows the app's language (`script(forAppLanguage:)`).
+    public static let scriptPreferenceKey = "musicLyricsScript"
+
+    /// The script lyrics show in: the viewer's choice, or the app language's while they leave it on Automatic.
+    public static func script(preference: NovelScript, appLanguage: String) -> NovelScript {
+        preference == .original ? script(forAppLanguage: appLanguage) : preference
+    }
+
+    /// Whether the words or their translation are Chinese, so a choice of script changes anything.
+    public var hasChinese: Bool {
+        Self.isChinese(lines.map(\.text)) || Self.isChinese(lines.compactMap(\.translation))
+    }
+
+    /// The script Chinese lyrics show in for an app language: Traditional for zh-Hant, Simplified for zh-Hans, and
+    /// as the catalog lists them for any other language.
+    public static func script(forAppLanguage language: String) -> NovelScript {
+        switch language {
+        case "zh-Hant": .traditional
+        case "zh-Hans": .simplified
+        default: .original
+        }
+    }
+
+    /// These lyrics with their Chinese written in `script`. The words and the translations are judged apart: a
+    /// Japanese song keeps its kanji (the transform would swap them for Chinese forms) while its Chinese translation
+    /// is converted. Each goes through the transform in one pass.
+    public func written(in script: NovelScript) -> MusicLyrics {
+        guard script != .original else { return self }
+        var result = self
+        let texts = lines.map(\.text)
+        if Self.isChinese(texts) {
+            for (index, text) in script.convert(texts).enumerated() {
+                result.lines[index].text = text
+                guard var words = lines[index].words else { continue }
+                // Convert the whole phrase first (头发 → 頭髮), then retain its syllable boundaries.
+                // A transform that changes the character count falls back to the readable whole line.
+                guard words.map(\.text).joined() == lines[index].text, text.count == lines[index].text.count else {
+                    result.lines[index].words = nil
+                    continue
+                }
+                var start = text.startIndex
+                for word in words.indices {
+                    let end = text.index(start, offsetBy: words[word].text.count)
+                    words[word].text = String(text[start..<end])
+                    start = end
+                }
+                result.lines[index].words = words
+            }
+        }
+        let translated = lines.indices.filter { lines[$0].translation != nil }
+        let translations = translated.map { lines[$0].translation ?? "" }
+        if Self.isChinese(translations) {
+            for (index, text) in zip(translated, script.convert(translations)) { result.lines[index].translation = text }
+        }
+        return result
+    }
+
+    /// Whether text is Chinese: Han characters, with kana and Hangul under a tenth of their number. Japanese and Korean
+    /// lyrics carry kana or Hangul on nearly every line; a Chinese song may quote a line of either.
+    static func isChinese(_ texts: [String]) -> Bool {
+        var han = 0, other = 0
+        for text in texts {
+            for scalar in text.unicodeScalars {
+                switch scalar.value {
+                case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0xF900...0xFAFF, 0x20000...0x2A6DF: han += 1
+                case 0x3040...0x30FF, 0x31F0...0x31FF, 0xFF66...0xFF9D, 0x1100...0x11FF, 0x3130...0x318F, 0xAC00...0xD7AF: other += 1
+                default: break
+                }
+            }
+        }
+        return han > 0 && other * 10 < han
+    }
+}
+
 public protocol MusicLyricsSource: Sendable {
     var platform: MusicPlatform { get }
     /// Nil when the catalog has none for the song.
@@ -120,12 +234,20 @@ extension QQMusicCatalog: MusicLyricsSource {
 
 extension NeteaseMusicCatalog: MusicLyricsSource {
     public func lyrics(songID: String) async throws -> MusicLyrics? {
-        Self.parseLyrics(try await neteaseJSON(MusicHTTP.url("https://music.163.com/api/song/lyric", [("id", songID), ("lv", "1"), ("tv", "1")])))
+        // yv/ytv add word timing (yrc) and its translation to the same answer; lrc stays as it was (#4424).
+        Self.parseLyrics(try await neteaseJSON(MusicHTTP.url("https://music.163.com/api/song/lyric", [
+            ("id", songID), ("lv", "1"), ("tv", "1"), ("yv", "1"), ("ytv", "1"),
+        ])))
     }
 
     static func parseLyrics(_ json: JSONValue) -> MusicLyrics? {
-        guard json["nolyric"]?.string != "true", let lyric = json[path: "lrc", "lyric"]?.string else { return nil }
+        guard json["nolyric"]?.string != "true" else { return nil }
         let translation = json[path: "tlyric", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        if let yrc = json[path: "yrc", "lyric"]?.string,
+           let timed = MusicLyrics.parseYRC(yrc, platform: .netease) {
+            return timed.addingTranslation(json[path: "ytlrc", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? translation)
+        }
+        guard let lyric = json[path: "lrc", "lyric"]?.string else { return nil }
         return MusicLyrics.parse(lyric, translation: translation, platform: .netease)
     }
 }

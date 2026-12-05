@@ -59,18 +59,32 @@ struct WatchNowTVPage: View {
     }
 
     @ViewBuilder private var rows: some View {
-        if sections.contains(.continueWatching) {
+        // In the viewer's order, with the sources they added (#3808).
+        ForEach(store.watchNowRows(config, shown: sections)) { row in
+            switch row {
+            case .section(let section): sectionRow(section)
+            case .source(let site): WatchNowTVSourceRail(site: site, config: config)
+            }
+        }
+        WatchNowEditButton().focusSection()
+    }
+
+    @ViewBuilder private func sectionRow(_ section: HomeSection) -> some View {
+        switch section {
+        case .upNext: EmptyView()
+        case .continueWatching:
             // The hero already shows the newest unfinished titles; leave them out of the rail below it (#2618).
             let heroIDs = Set(upNext.map(\.id))
-            let history = store.visibleHistory.filter { !heroIDs.contains($0.id) }
+            let history = store.continueWatching.filter { !heroIDs.contains($0.id) }
             if !history.isEmpty {
-                WatchNowTVRail(title: L10n.text("Continue Watching"), seeAll: WatchNowTVSeeAll(height: WatchNowTVCover.height) { store.section = .history }) {
-                    ForEach(history.prefix(12)) { HistoryCard(entry: $0) }
+                WatchNowTVRail(title: L10n.text("Continue Watching"), seeAll: WatchNowTVSeeAll(height: HistoryMetrics.landscapeCard / HistoryMetrics.landscapeShape) { store.section = .history }) {
+                    ForEach(history.prefix(12)) {
+                        HistoryCard(entry: $0, posterAspectRatio: HistoryMetrics.landscapeShape, cardWidth: HistoryMetrics.landscapeCard)
+                    }
                 }
                 .id("continue")
             }
-        }
-        if sections.contains(.pinnedSources) {
+        case .pinnedSources:
             let pinned = store.orderedSites(config).filter { store.pinnedSources.contains($0, origin: config.origin) }
             if !pinned.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
@@ -87,23 +101,25 @@ struct WatchNowTVPage: View {
                 }
                 .accessibilityIdentifier("home.pinnedSources")
             }
-        }
-        if sections.contains(.recommendations) { RecommendationsView(config: config, rails: true).id("recommendations") }
-        if sections.contains(.favorites), !store.visibleFavorites.isEmpty {
-            WatchNowTVRail(title: L10n.text("Favorites"), seeAll: WatchNowTVSeeAll(height: WatchNowTVCover.height) { store.section = .favorites }) {
-                ForEach(Array(store.visibleFavorites.prefix(20))) { WatchNowTVFavorite(item: $0) }
+        case .recommendations: RecommendationsView(config: config, rails: true).id("recommendations")
+        case .favorites:
+            if !store.visibleFavorites.isEmpty {
+                WatchNowTVRail(title: L10n.text("Favorites"), seeAll: WatchNowTVSeeAll(height: WatchNowTVCover.height) { store.section = .favorites }) {
+                    ForEach(Array(store.visibleFavorites.prefix(20))) { WatchNowTVFavorite(item: $0) }
+                }
+                .id("favorites")
             }
-            .id("favorites")
-        }
-        if sections.contains(.liveTV), !store.liveSources.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                WatchNowTVHeading(title: L10n.text("Live TV"))
-                // Every platform, then one row of playlists.
-                LiveSourceGrid(sources: store.liveSources.filter(\.isBuiltIn) + store.liveSources.filter { !$0.isBuiltIn }.prefix(3), titled: false)
-                    .padding(.horizontal, DiscoverLayout.gutter).padding(.vertical, 24)
-                    .focusSection()
+        case .liveTV:
+            if !store.liveSources.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    WatchNowTVHeading(title: L10n.text("Live TV"))
+                    // Every platform, then one row of playlists.
+                    LiveSourceGrid(sources: store.liveSources.filter(\.isBuiltIn) + store.liveSources.filter { !$0.isBuiltIn }.prefix(3), titled: false)
+                        .padding(.horizontal, DiscoverLayout.gutter).padding(.vertical, 24)
+                        .focusSection()
+                }
+                .id("live")
             }
-            .id("live")
         }
     }
 }
@@ -115,7 +131,8 @@ private struct WatchNowTVBackdrop: View {
     let height: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
-        DiscoverBackdrop(paint: state.paint, width: width, heroHeight: height, scrollY: state.scrollY, trailer: nil, playsTrailer: false)
+        DiscoverBackdrop(paint: state.paint, width: width, heroHeight: height, scrollY: state.scrollY, trailer: nil, playsTrailer: false,
+                         heroCover: true, coverFailed: state.coverFailed)
             .id(state.selected)
             .transition(.opacity)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: state.selected)
@@ -475,7 +492,8 @@ private struct WatchNowTVFavorite: View {
             plate(title: channel.name, detail: channel.displayGroup, action: { store.watchFavorite(channel) }) {
                 ChannelLogo(channel: channel).frame(width: 140, height: 140)
             }
-        case .music(let track):
+        case .music(let saved):
+            let track = store.favorites.liked(saved)
             plate(title: track.title, detail: track.artistLine, action: { store.music.play(track) }) {
                 MusicArtwork(url: track.artwork, size: 170)
             }
@@ -537,7 +555,7 @@ struct WatchNowTVCategoryRail: View {
                     if let row {
                         ForEach(row.videos.prefix(20)) { video in
                             let cover = WatchNowTVCover(title: video.name, detail: video.remarks, poster: video.poster, headers: video.posterHeaders)
-                            if isIndex {
+                            if isIndex && !video.isFolder {
                                 Button { store.searchVideos(video.name) } label: { cover }.cardButton()
                             } else {
                                 RouteLink { CatalogDestination(video: video, client: client) } label: { cover }.cardButton()
@@ -567,6 +585,9 @@ struct WatchNowTVCategoryRail: View {
     var paints: [String: DiscoverPaint] = [:]
     var details: [String: TMDBMatch.Details] = [:]
     var paint: DiscoverPaint? { selected.flatMap { paints[$0] } }
+    /// Titles whose cover could not be loaded.
+    var failed: Set<String> = []
+    var coverFailed: Bool { paint == nil && selected.map(failed.contains) == true }
 
     /// Artwork for each title, two at a time, the shown one first: on Apple TV the TMDB backdrop this device already has
     /// for it (from its page), else its own poster, blurred; on iPhone the TMDB cover, else its own. Never a new TMDB lookup.
@@ -599,7 +620,7 @@ struct WatchNowTVCategoryRail: View {
             for await (id, details, paint) in group {
                 guard !Task.isCancelled else { group.cancelAll(); break }
                 if let details { self.details[id] = details }
-                if let paint { paints[id] = paint }
+                if let paint { paints[id] = paint } else { failed.insert(id) }
                 if let entry = remaining.next() { enqueue(entry) }
             }
         }

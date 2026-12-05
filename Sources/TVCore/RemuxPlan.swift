@@ -35,8 +35,9 @@ struct RemuxPlan: Sendable, Equatable {
         var isAtmos: Bool { kind == .audio && codec == "eac3" && profile == 30 }
     }
     enum Mode: Int32, Sendable { case copy = 0, aac = 1, h264 = 2, hevc = 3 }
-    /// How copied HEVC keeps its Dolby Vision configuration.
-    enum DolbyVision: Int32, Sendable { case drop = 0, hvc1 = 1, dvh1 = 2 }
+    /// How copied HEVC keeps its Dolby Vision configuration. `profile81`: profile 7 rewritten as 8.1, on an hvc1 entry
+    /// as profile 8 is (`tvm_dovi_unit_p81`).
+    enum DolbyVision: Int32, Sendable { case drop = 0, hvc1 = 1, dvh1 = 2, profile81 = 3 }
     struct Track: Sendable, Equatable {
         var stream: Stream
         var mode: Mode = .copy
@@ -164,8 +165,9 @@ struct RemuxPlan: Sendable, Equatable {
         switch stream.codec {
         case "h264" where stream.bitDepth <= 8 && plain && !stream.intraRefresh: return track
         case "hevc" where device.hevc && stream.bitDepth <= 10 && plain:
-            // Profile 5 is Dolby Vision alone; 8 has an HDR10 (or SDR, HLG) base. Others keep their base only.
-            track.dolbyVision = stream.doviProfile == 5 ? .dvh1 : stream.doviProfile == 8 ? .hvc1 : .drop
+            // Profile 5 is Dolby Vision alone; 8 has an HDR10 (or SDR, HLG) base. 7 adds an enhancement layer to an
+            // HDR10 base, which Apple devices don't decode: without it, it is 8.1. Others keep their base only.
+            track.dolbyVision = stream.doviProfile == 5 ? .dvh1 : stream.doviProfile == 8 ? .hvc1 : stream.doviProfile == 7 ? .profile81 : .drop
             return track
         case "av1" where device.av1 && stream.bitDepth <= 10 && plain: return track
         default: break
@@ -228,6 +230,12 @@ struct RemuxPlan: Sendable, Equatable {
         return bounds + [end]
     }
 
+    /// The widest gap between two keyframes an index can have and still list them all: TVMedia's `MAXGOP`. A wider one
+    /// is the few keyframes FFmpeg read while opening a file without an index, such as a Blu-ray disc image's MPEG
+    /// transport stream (four or six for a 45-minute title: some at the start, one near the end). Taken for a full
+    /// index, they made the whole title one segment, and a resume at 14 minutes read the 1.7 GB before it first.
+    static let widestIndexGap: Int64 = 60_000_000
+
     /// Whether the file's index lists keyframes up to its end. `segmentBounds` then cuts at them, so every segment
     /// begins with one; otherwise it cuts even segments, which begin wherever the stride falls.
     static func startsAtKeyframes(keyframes: [Int64], start: Int64, duration: Int64) -> Bool {
@@ -235,7 +243,7 @@ struct RemuxPlan: Sendable, Equatable {
         let keys = keyframes.filter { $0 < end }
         let widest = zip(keys.dropFirst(), keys).map { $0 - $1 }.max() ?? 0
         let slack = max(3 * widest, min(30_000_000, duration / 4))
-        guard keys.count > 1, let last = keys.last, last >= end - slack else { return false }
+        guard keys.count > 1, let last = keys.last, last >= end - slack, widest <= widestIndexGap else { return false }
         return true
     }
 
@@ -503,9 +511,9 @@ struct RemuxPlan: Sendable, Equatable {
         }
     }
 
-    /// A profile 8 picture's Dolby Vision entry for SUPPLEMENTAL-CODECS.
+    /// A profile 8 picture's Dolby Vision entry for SUPPLEMENTAL-CODECS (profile 7's too, made 8.1).
     func supplementalCodec(initialization data: Data) -> String? {
-        guard tracks[0].mode == .copy, tracks[0].dolbyVision == .hvc1,
+        guard tracks[0].mode == .copy, [.hvc1, .profile81].contains(tracks[0].dolbyVision),
               let dovi = Self.box("dvcC", in: data) ?? Self.box("dvvC", in: data), let value = Self.doviCodec(dovi) else { return nil }
         guard let brand = [1: "db1p", 2: "db2g", 4: "db4h"][value.compatibility] else { return nil }
         return "\(value.codec)/\(brand)"

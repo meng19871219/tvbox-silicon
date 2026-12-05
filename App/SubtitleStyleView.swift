@@ -257,24 +257,70 @@ private struct FormSubtitleStylePage: View {
     @Binding var slot: SubtitleStyle.Slot
     @Binding var adjusting: Bool
     @Binding var delay: Double
+    #if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    #endif
 
+    /// The picture sits over the choices; on a phone held sideways it sits beside them instead (#3916): above, its
+    /// 16:9 frame took nearly the whole height of the screen and left the choices no room to show or scroll.
     var body: some View {
+        #if os(iOS)
+        if verticalSizeClass == .compact {
+            form
+                .safeAreaInset(edge: .leading, spacing: 0) {
+                    preview
+                        .padding(.leading, Layout.gutter).padding(.trailing, 12)
+                        .containerRelativeFrame(.horizontal) { width, _ in width * 0.42 }
+                        .frame(maxHeight: .infinity)
+                        .background(.bar)
+                }
+                .settingsForm(L10n.text("Subtitle Settings"))
+        } else {
+            stacked
+        }
+        #else
+        stacked
+        #endif
+    }
+
+    private var stacked: some View {
+        form
+            .safeAreaInset(edge: .top, spacing: 0) {
+                preview
+                    .frame(maxWidth: 560)
+                    .padding(.horizontal, Layout.gutter).padding(.vertical, 12)
+                    .frame(maxWidth: .infinity)
+                    .background(.bar)
+            }
+            .settingsForm(L10n.text("Subtitle Settings"))
+    }
+
+    private var preview: some View {
+        SubtitlePreview(style: $style, draggable: true, adjusting: $adjusting)
+            .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+    }
+
+    private var form: some View {
         Form {
             Group {
-                Section {
+                SettingsCardSection {
                     Picker(L10n.text("Subtitles"), selection: $slot) {
                         ForEach(SubtitleStyle.Slot.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     .disabled(adjusting)
                     .accessibilityIdentifier("subtitles.style.slot")
+                } header: {
+                    EmptyView()
+                } footer: {
+                    EmptyView()
                 }
                 playbackSection
                 hdrSection
                 textSection
                 effectsSection
                 if slot == .primary {
-                    Section {
+                    SettingsCardSection {
                         SubtitleAdjustmentRow(title: L10n.text("Primary Subtitle Delay"), value: $delay,
                                               range: SubtitleDelay.range, step: SubtitleDelay.step, standard: 0,
                                               identifier: "subtitles.style.delay", format: SubtitleDelay.title)
@@ -282,31 +328,25 @@ private struct FormSubtitleStylePage: View {
                         Text(L10n.text("Positive values show the video's own primary subtitles later. Adjust each subtitle file's timing in the playback menu."))
                     }
                 }
-                Section {
+                SettingsCardSection {
                     SettingsActionRow(symbol: "arrow.counterclockwise", title: L10n.text("Reset to Standard")) {
                         style = slot.standardStyle
                     }
                     .disabled(style == slot.standardStyle)
                     .accessibilityIdentifier("subtitles.style.reset")
+                } header: {
+                    EmptyView()
                 } footer: {
                     Text(L10n.text("Saves a separate style for each subtitle track and applies it to videos already playing. ASS keeps its authored fonts and effects; PGS uses size, position and opacity."))
                 }
             }
+            .environment(\.settingsGlassCards, true)
             .settingsRows()
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            SubtitlePreview(style: $style, draggable: true, adjusting: $adjusting)
-                .frame(maxWidth: 560)
-                .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
-                .padding(.horizontal, Layout.gutter).padding(.vertical, 12)
-                .frame(maxWidth: .infinity)
-                .background(.bar)
-        }
-        .settingsForm(L10n.text("Subtitle Settings"))
     }
 
     private var playbackSection: some View {
-        Section {
+        SettingsCardSection {
             Picker(L10n.text("Position"), selection: Binding(get: { SubtitleSpot.of(style) },
                                                           set: { if let spot = $0 { spot.apply(to: &style) } })) {
                 ForEach(SubtitleSpot.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
@@ -336,7 +376,7 @@ private struct FormSubtitleStylePage: View {
     }
 
     private var hdrSection: some View {
-        Section {
+        SettingsCardSection {
             Toggle(L10n.text("HDR Subtitles"), isOn: $style.hdrEnabled)
                 .accessibilityIdentifier("subtitles.style.hdr")
             SubtitleAdjustmentRow(title: L10n.text("HDR Subtitle Brightness"), value: $style.hdrBrightness,
@@ -344,13 +384,15 @@ private struct FormSubtitleStylePage: View {
                                   identifier: "subtitles.style.hdrBrightness", adjusting: $adjusting,
                                   format: { $0.formatted(.number.precision(.fractionLength(2))) + "×" })
                 .disabled(!style.hdrEnabled)
+        } header: {
+            EmptyView()
         } footer: {
             Text(L10n.text("Requires an HDR display. Brightness is a multiple of SDR white; SDR displays limit the result."))
         }
     }
 
     private var textSection: some View {
-        Section {
+        SettingsCardSection {
             Toggle(L10n.text("Use Custom Style"), isOn: $style.usesCustomStyle)
                 .accessibilityIdentifier("subtitles.style.custom")
             Group {
@@ -380,11 +422,13 @@ private struct FormSubtitleStylePage: View {
                 Text(L10n.text("Traditional")).tag(NovelScript.traditional)
                 Text(L10n.text("Simplified")).tag(NovelScript.simplified)
             }
-        } header: { Text(L10n.text("Custom Style")) }
+        } header: { Text(L10n.text("Custom Style")) } footer: {
+            EmptyView()
+        }
     }
 
     private var effectsSection: some View {
-        Section {
+        SettingsCardSection {
             Picker(L10n.text("Text Edge"), selection: $style.edge) {
                 ForEach(SubtitleStyle.Edge.allCases, id: \.self) { Text($0.title).tag($0) }
             }
@@ -402,7 +446,9 @@ private struct FormSubtitleStylePage: View {
             }
             ColorPicker(L10n.text("Background Color"), selection: Binding(get: { style.backgroundRGBA.swiftUIColor },
                                                                          set: { style.backgroundColor = SubtitleStyle.RGBA($0) }), supportsOpacity: true)
-        } header: { Text(L10n.text("Effects")) }
+        } header: { Text(L10n.text("Effects")) } footer: {
+            EmptyView()
+        }
         .disabled(!style.usesCustomStyle)
     }
 
@@ -412,7 +458,7 @@ private struct FormSubtitleStylePage: View {
 }
 
 /// Precise steps, a slider and a reset, all operating on the same saved value.
-private struct SubtitleAdjustmentRow: View {
+struct SubtitleAdjustmentRow: View {
     let title: String
     @Binding var value: Double
     let range: ClosedRange<Double>
@@ -617,13 +663,7 @@ private struct TVSubtitleStylePage: View {
     }
 
     /// #2725: the row's value, named as the novel reader's script picker names the same three choices.
-    private static func scriptTitle(_ script: NovelScript) -> String {
-        switch script {
-        case .original: L10n.text("Original Text")
-        case .traditional: L10n.text("Traditional")
-        case .simplified: L10n.text("Simplified")
-        }
-    }
+    private static func scriptTitle(_ script: NovelScript) -> String { TVSubtitleStyleMenu.scriptTitle(script) }
 
     private static func next<Choice: CaseIterable & Equatable>(_ choice: Choice) -> Choice where Choice.AllCases == [Choice] {
         let all = Choice.allCases
@@ -671,7 +711,7 @@ private struct TVSubtitlePositioner: View {
 }
 
 /// A TV remote can step in either direction without cycling past the minimum.
-private struct TVSubtitleValuePage: View {
+struct TVSubtitleValuePage: View {
     let title: String
     @Binding var value: Double
     let range: ClosedRange<Double>
@@ -732,6 +772,78 @@ private struct TVSubtitleFontPage: View {
                     .glassRow()
                 }
             }
+        }
+    }
+}
+
+/// The player's Subtitle Style menu (#3734, #3560): the common choices of the editor above, saved at once, so the
+/// playing video's subtitles take them live (`SubtitleStyle.changed`) while it plays on. The rest of the editor
+/// stays in Settings.
+enum TVSubtitleStyleMenu {
+    @MainActor static func make(secondary: Bool) -> UIMenu {
+        var children = items(for: .primary)
+        if secondary {
+            children.append(UIMenu(title: SubtitleStyle.Slot.secondary.title, image: UIImage(systemName: "captions.bubble"),
+                                   children: items(for: .secondary)))
+        }
+        return UIMenu(title: L10n.text("Subtitle Style"), image: UIImage(systemName: "textformat.size"), children: children)
+    }
+
+    @MainActor private static func items(for slot: SubtitleStyle.Slot) -> [UIMenuElement] {
+        let style = SubtitleStyle.load(for: slot)
+        let percent = FloatingPointFormatStyle<Double>.Percent().precision(.fractionLength(0))
+        var sizes: [Double] = [3, 3.5, 4, 4.5, 5, 5.5, 6, 7, 8, 9]
+        if !sizes.contains(where: { abs($0 - style.size) < 0.001 }) { sizes.append(style.size); sizes.sort() }
+        var opacities: [Double] = [0.25, 0.5, 0.75, 1]
+        if !opacities.contains(where: { abs($0 - style.opacity) < 0.001 }) { opacities.append(style.opacity); opacities.sort() }
+        let spot = SubtitleSpot.of(style)
+        return [
+            choices(L10n.text("Size"), "textformat.size", sizes, slot: slot, title: { ($0 / 5).formatted(percent) },
+                    isOn: { abs($0 - style.size) < 0.001 }) { $0.size = $1 },
+            choices(L10n.text("Position"), "arrow.up.and.down", SubtitleSpot.allCases, slot: slot, title: \.title,
+                    isOn: { $0 == spot }) { $1.apply(to: &$0) },
+            choices(L10n.text("Opacity"), "circle.lefthalf.filled", opacities, slot: slot, title: { $0.formatted(percent) },
+                    isOn: { abs($0 - style.opacity) < 0.001 }) { $0.opacity = $1 },
+            UIAction(title: L10n.text("Use Custom Style"), state: style.usesCustomStyle ? .on : .off) { _ in
+                change(slot) { $0.usesCustomStyle.toggle() }
+            },
+            choices(L10n.text("Color"), "paintpalette", SubtitleStyle.TextColor.allCases, slot: slot, title: \.title,
+                    isOn: { style.customColor == nil && $0 == style.color }) { $0.color = $1; $0.customColor = nil },
+            UIAction(title: L10n.text("Bold"), state: style.bold ? .on : .off) { _ in change(slot) { $0.bold.toggle() } },
+            choices(L10n.text("Shadow"), "shadow", SubtitleStyle.Edge.allCases, slot: slot, title: \.title,
+                    isOn: { $0 == style.edge }) { $0.edge = $1 },
+            choices(L10n.text("Background"), "rectangle.fill", SubtitleStyle.Backdrop.allCases, slot: slot, title: \.title,
+                    isOn: { style.backgroundColor == nil && $0 == style.backdrop }) { $0.backdrop = $1; $0.backgroundColor = nil },
+            choices(L10n.text("Chinese Script"), "character", NovelScript.allCases, slot: slot, title: scriptTitle,
+                    isOn: { $0 == style.script }) { $0.script = $1 },
+            UIMenu(options: .displayInline, children: [
+                UIAction(title: L10n.text("Reset to Standard"), image: UIImage(systemName: "arrow.counterclockwise"),
+                         attributes: style == slot.standardStyle ? [.disabled] : []) { _ in slot.standardStyle.save(for: slot) },
+            ]),
+        ]
+    }
+
+    @MainActor private static func choices<Choice: Sendable>(_ title: String, _ symbol: String, _ options: [Choice], slot: SubtitleStyle.Slot,
+                                                              title name: (Choice) -> String, isOn: (Choice) -> Bool,
+                                                              set: @escaping @MainActor @Sendable (inout SubtitleStyle, Choice) -> Void) -> UIMenu {
+        UIMenu(title: title, image: UIImage(systemName: symbol), children: options.map { option in
+            UIAction(title: name(option), state: isOn(option) ? .on : .off) { _ in change(slot) { set(&$0, option) } }
+        })
+    }
+
+    /// The style saved after `edit`, which the player's subtitles follow at once.
+    @MainActor private static func change(_ slot: SubtitleStyle.Slot, _ edit: (inout SubtitleStyle) -> Void) {
+        var style = SubtitleStyle.load(for: slot)
+        edit(&style)
+        style.save(for: slot)
+    }
+
+    /// #2725: the choice named as the novel reader's script picker names the same three.
+    static func scriptTitle(_ script: NovelScript) -> String {
+        switch script {
+        case .original: L10n.text("Original Text")
+        case .traditional: L10n.text("Traditional")
+        case .simplified: L10n.text("Simplified")
         }
     }
 }

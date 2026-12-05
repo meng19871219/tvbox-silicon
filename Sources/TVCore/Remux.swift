@@ -131,16 +131,21 @@ public enum Remux {
         public let dolbyVision: Bool
     }
 
-    /// The picture behind `url` when it is served as HDR, not converted to SDR; nil otherwise.
+    /// The picture behind `url` when it is served as HDR, not converted to SDR; nil otherwise. Dolby Vision when the
+    /// master playlist names it: profile 5, or profile 8 (and 7 made 8.1) on its HDR10 base, which AVKit shows in
+    /// Dolby Vision too. Asked for as HDR10, the TV stayed in HDR10 with "Match Dynamic Range for HDR Only" (#4390).
     public static func hdrPicture(_ url: URL) -> HDRPicture? {
-        guard let plan = session(url)?.plan, let video = plan.tracks.first, video.kind == .video, plan.videoRange != "SDR" else { return nil }
+        guard let session = session(url), let plan = session.plan, let video = plan.tracks.first, video.kind == .video,
+              plan.videoRange != "SDR" else { return nil }
         return HDRPicture(width: video.stream.width, height: video.stream.height, frameRate: video.stream.frameRate,
-                          transfer: plan.videoRange == "HLG" ? 18 : 16, dolbyVision: plan.isDolbyVision)
+                          transfer: plan.videoRange == "HLG" ? 18 : 16,
+                          dolbyVision: plan.isDolbyVision || session.variant?.contains("dvh1.") == true)
     }
 
-    /// The source's Dolby Vision profile when the picture behind `url` is served without it (profile 7, say).
+    /// The source's Dolby Vision profile when the picture behind `url` is served without it or as another profile
+    /// (profile 7 as 8.1).
     public static func droppedDolbyVision(_ url: URL) -> Int? {
-        guard let track = session(url)?.plan.tracks.first, track.kind == .video, track.dolbyVision == .drop,
+        guard let track = session(url)?.plan.tracks.first, track.kind == .video, [.drop, .profile81].contains(track.dolbyVision),
               track.stream.doviProfile > 0 else { return nil }
         return track.stream.doviProfile
     }
@@ -789,7 +794,12 @@ actor RemuxServer {
                         try await write(Data(header.utf8), to: connection)
                     }
                     offset += bytes.count
-                    try await write(Data(String(bytes.count, radix: 16).utf8) + Data("\r\n".utf8) + bytes + Data("\r\n".utf8), to: connection)
+                    // The chunk's size line, its bytes and its end go out as three sends, in order: joining them copied each
+                    // read (up to `RemuxSegment.readSize`) into a new buffer, and on a phone short of memory that
+                    // allocation trapped (d8ea366ee165, a015dc6bae28, 85ccf66417f4). The last send paces the loop.
+                    connection.send(content: Data("\(String(bytes.count, radix: 16))\r\n".utf8), completion: .idempotent)
+                    connection.send(content: bytes, completion: .idempotent)
+                    try await write(Data("\r\n".utf8), to: connection)
                 }
                 if !started {
                     // An empty segment (a subtitle one without cues has its header at least).

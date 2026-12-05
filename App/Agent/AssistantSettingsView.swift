@@ -149,8 +149,8 @@ import AuthenticationServices
 struct AssistantSettingsView: View {
     @Environment(AssistantController.self) private var assistant
     @State private var model = AssistantSettingsModel()
-    @AppStorage(AgentSettings.enabledKey) private var enabled = false
-    @AppStorage(AgentSettings.asksKey) private var asks = true
+    @StoredSetting(AgentSettings.enabledKey) private var enabled = false
+    @StoredSetting(AgentSettings.asksKey) private var asks = true
     @State private var confirmsClear = false
 
     var body: some View {
@@ -195,17 +195,20 @@ struct AssistantSettingsView: View {
     private var page: some View {
         @Bindable var model = model
         return Form { Group {
-            Section {
+            SettingsCardSection {
                 Toggle(isOn: $enabled) {
                     FormLabel(symbol: "sparkles", tint: Brand.cyan, title: L10n.text("Assistant"))
                 }
                 .settingsSwitch()
                 .accessibilityIdentifier("assistant.enabled")
+            } header: {
+                EmptyView()
             } footer: {
-                Text(AssistantSettingsModel.howToOpen)
+                // Subtitle translation needs this page, but its switch is in the player (#3875).
+                Text(AssistantSettingsModel.howToOpen + " " + L10n.text("It can also translate subtitles as you watch: turn on Translate with Assistant in the player's Subtitles menu."))
             }
 
-            Section {
+            SettingsCardSection {
                 if AgentSettings.offersChatGPTSignIn {
                     Picker(selection: Binding(get: { model.kind }, set: { model.choose($0) })) {
                         Text(L10n.text("ChatGPT")).tag(AssistantSettingsModel.Kind.chatGPT)
@@ -231,12 +234,14 @@ struct AssistantSettingsView: View {
                 }
             }
 
-            Section {
+            SettingsCardSection {
                 Picker(selection: $model.model) {
                     Text(L10n.text("Automatic")).tag(String?.none)
                     ForEach(model.models) { Text($0.name).tag(String?.some($0.id)) }
                     // The saved one, while the list hasn't loaded.
-                    if let picked = model.model, !model.models.contains(where: { $0.id == picked }) { Text(picked).tag(String?.some(picked)) }
+                    if let picked = model.model, !model.models.contains(where: { $0.id == picked }) {
+                        Text(picked).tag(String?.some(picked))
+                    }
                 } label: {
                     FormLabel(symbol: "cpu", tint: .gray, title: L10n.text("Model"))
                 }
@@ -245,20 +250,26 @@ struct AssistantSettingsView: View {
                     FormLabel(symbol: "hand.raised.fill", tint: .orange, title: L10n.text("Ask Before Changes"))
                 }
                 .settingsSwitch()
+            } header: {
+                EmptyView()
             } footer: {
                 Text(AssistantSettingsModel.asksNote)
             }
 
-            Section {
+            SettingsCardSection {
                 Button(role: .destructive) { confirmsClear = true } label: {
                     FormLabel(symbol: "trash.fill", tint: .red, title: L10n.text("Clear Conversation")).foregroundStyle(.red)
                 }
                 .formRowButton()
                 .disabled(assistant.messages.isEmpty)
+            } header: {
+                EmptyView()
             } footer: {
                 Text(AssistantSettingsModel.privacyNote)
             }
-        }.settingsRows() }
+        }
+        .environment(\.settingsGlassCards, true)
+        .settingsRows() }
         .settingsForm(L10n.text("Assistant"))
     }
 
@@ -395,6 +406,8 @@ private struct AssistantModelPage: View {
 /// loopback listener, then closes it. Closing the sheet stops the sign-in.
 @MainActor final class AssistantWebSignIn: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
+    /// Counts the pages shown, so a sheet replaced by a retry's page doesn't stop the sign-in when it goes away.
+    private var shown = 0
 
     func run() async throws {
         defer { session?.cancel(); session = nil }
@@ -402,18 +415,35 @@ private struct AssistantModelPage: View {
     }
 
     private func present(_ url: URL) {
+        // A retry (the first code refused, see ChatGPTSignIn.signIn) shows the page again: the earlier sheet goes first.
+        let earlier = session
+        session = nil
+        earlier?.cancel()
+        shown += 1
+        let mine = shown
         // The answer goes to the loopback address, not to an app scheme, so the sheet never completes by itself.
         let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "yingxia-assistant") { [weak self] _, _ in
             Task { @MainActor in
                 // Closed by the viewer; after a sign-in it is closed here, with `session` already let go.
-                guard let self, self.session != nil else { return }
+                guard let self, self.session != nil, self.shown == mine else { return }
                 self.session = nil
                 ChatGPTSignIn.shared.cancelSignIn()
             }
         }
+        // A private page for each attempt (#3925). OpenAI keeps the sign-in in progress in a cookie (auth-session-minimized)
+        // that the next authorization in the same browser replaces; with the shared Safari cookies, an earlier attempt, a
+        // closed sheet or another app's ChatGPT sign-in left one behind, and finishing on OpenAI's page then failed with
+        // "login_challenge_not_found_in_session". The viewer types their account each time, which a sign-in rarely needs.
+        session.prefersEphemeralWebBrowserSession = true
         session.presentationContextProvider = self
         self.session = session
-        session.start()
+        guard earlier != nil else { session.start(); return }
+        // A sheet that is still closing makes the next one fail to open.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard let self, self.shown == mine, self.session === session else { return }
+            session.start()
+        }
     }
 
     nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
