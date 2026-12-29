@@ -162,7 +162,9 @@ final class FlakyServer: URLProtocol, @unchecked Sendable {
         return URL(string: "https://flaky.test/bad/\(name)")!
     }
     static func requests(_ key: String) -> Int { lock.withLock { counts[key, default: 0] } }
-    override class func canInit(with request: URLRequest) -> Bool { request.url?.host() == "flaky.test" }
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host() == "flaky.test" || request.url?.port == pluginPort }
+    /// A plugin's own server on this device: `gateway` links under 127.0.0.1.
+    static let pluginPort = 7
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         guard let url = request.url, let client else { return }
@@ -244,6 +246,54 @@ final class FlakyServer: URLProtocol, @unchecked Sendable {
         await stream.clear()
     }
 
+    /// The drive refuses the link a plugin's own server holds (a VPN was turned off), and that server answers 502 to every
+    /// request until the episode is resolved again, under the same address (#8872).
+    @Test func aRemuxReadRenewsAPluginLinkThatOnlyAnswers502() async throws {
+        let bytes = file(4096)
+        FlakyServer.add("vpn.mkv", bytes)
+        let configuration = FlakyServer.session.configuration, counter = CloudCounter()
+        let prefix = try await RangeConnection.open(FlakyServer.link("vpn.mkv", budget: 1), headers: [:], from: 0, through: 511,
+                                                    configuration: configuration, counter: counter)
+        _ = FlakyServer.gateway("vpn.mkv", failures: 1000)
+        let link = URL(string: "http://127.0.0.1:\(FlakyServer.pluginPort)/bad/vpn.mkv")!
+        let renewals = Counter()
+        let source = StreamingRemuxSource(url: link, headers: [:], configuration: configuration, counter: counter, first: prefix) {
+            renewals.add()
+            _ = FlakyServer.gateway("vpn.mkv", failures: 0)
+            return CloudStreams.Source(url: link, headers: [:], length: bytes.count, name: "vpn.mkv")
+        }
+        #expect(try await source.read(at: 2048, count: 256) == bytes.subdata(in: 2048..<2304))
+        #expect(renewals.value == 1)
+        await source.close()
+    }
+
+    /// After suspension the cached prefix still plays, but the listener that served it is gone (#8375).
+    @Test(arguments: [true, false])
+    func aRemuxReadPastThePrefixRenewsADeadLoopbackLink(sameLength: Bool) async throws {
+        let bytes = file(4096)
+        FlakyServer.add("paused.mkv", bytes)
+        let fresh = FlakyServer.link("paused.mkv", budget: 2)
+        let configuration = FlakyServer.session.configuration
+        let counter = CloudCounter()
+        let prefix = try await RangeConnection.open(fresh, headers: [:], from: 0, through: 511,
+                                                    configuration: configuration, counter: counter)
+        let stale = URL(string: "http://127.0.0.1:1/relay/episode/0.mkv")!
+        let renewals = Counter()
+        let source = StreamingRemuxSource(url: stale, headers: [:], configuration: configuration, counter: counter, first: prefix) {
+            renewals.add()
+            return CloudStreams.Source(url: fresh, headers: [:], length: sameLength ? bytes.count : bytes.count + 1, name: "paused.mkv")
+        }
+        defer { Task { await source.close() } }
+        #expect(try await source.read(at: 480, count: 32) == bytes[480..<512])
+        #expect(renewals.value == 0)
+        if sameLength {
+            #expect(try await source.read(at: 512, count: 64) == bytes[512..<576])
+        } else {
+            await #expect(throws: URLError.self) { _ = try await source.read(at: 512, count: 64) }
+        }
+        #expect(renewals.value == 1)
+    }
+
     /// A loopback proxy that moved and refuses on its new port too: the new port is tried once at once, then the read
     /// waits like any dropped connection and gives up, instead of retrying on the shared refresh's outcome for 10 s.
     @Test func aProxyRefusingOnItsNewPortIsNotRetriedInALoop() async throws {
@@ -301,12 +351,34 @@ final class FlakyServer: URLProtocol, @unchecked Sendable {
         FlakyServer.add("episode.mp3", mp4, type: "audio/mpeg")
         var mp3 = Data("ID3".utf8); mp3.append(file(5000))
         FlakyServer.add("song.mp3", mp3, type: "audio/mpeg")
-        let video = await ContainerRescue.hiddenVideoType(for: FlakyServer.link("episode.mp3", budget: 5), headers: [:], session: FlakyServer.session)
-        #expect(video == "video/mp4")
-        let song = await ContainerRescue.hiddenVideoType(for: FlakyServer.link("song.mp3", budget: 5), headers: [:], session: FlakyServer.session)
+        let video = await ContainerRescue.hiddenVideo(for: FlakyServer.link("episode.mp3", budget: 5), headers: [:], session: FlakyServer.session)
+        #expect(video == .mimeType("video/mp4"))
+        let song = await ContainerRescue.hiddenVideo(for: FlakyServer.link("song.mp3", budget: 5), headers: [:], session: FlakyServer.session)
         #expect(song == nil)
-        let refused = await ContainerRescue.hiddenVideoType(for: FlakyServer.link("episode.mp3", budget: 0), headers: [:], session: FlakyServer.session)
+        let refused = await ContainerRescue.hiddenVideo(for: FlakyServer.link("episode.mp3", budget: 0), headers: [:], session: FlakyServer.session)
         #expect(refused == nil)
+        // An MKV behind the name (#7578) is repackaged: AVPlayer shows no Matroska however it is told.
+        var mkv = Data([0x1A, 0x45, 0xDF, 0xA3]); mkv.append(file(5000))
+        FlakyServer.add("E216.mp3", mkv, type: "audio/mpeg")
+        let matroska = await ContainerRescue.hiddenVideo(for: FlakyServer.link("E216.mp3", budget: 5), headers: [:], session: FlakyServer.session)
+        #expect(matroska == .repackage)
+    }
+
+    /// An audiobook chapter's `.m4s` served as application/octet-stream (#9669), which AVPlayer refuses by name and type,
+    /// gets the type its bytes say; a page, a container AVPlayer can't play and a refused link give none.
+    @Test func aRefusedSoundsTypeIsReadFromItsBytes() async throws {
+        var m4s = Data([0, 0, 0, 0x20] + Array("ftypiso5".utf8)); m4s.append(file(5000))
+        FlakyServer.add("chapter.m4s", m4s)
+        var mkv = Data([0x1A, 0x45, 0xDF, 0xA3]); mkv.append(file(5000))
+        FlakyServer.add("chapter.mka", mkv)
+        FlakyServer.add("chapter.html", Data("<!doctype html><html></html>".utf8))
+        func type(_ name: String, budget: Int = 5) async -> String? {
+            await ContainerRescue.containerType(of: FlakyServer.link(name, budget: budget), headers: [:], session: FlakyServer.session)
+        }
+        #expect(await type("chapter.m4s") == "video/mp4")
+        #expect(await type("chapter.mka") == nil)
+        #expect(await type("chapter.html") == nil)
+        #expect(await type("chapter.m4s", budget: 0) == nil)
     }
 }
 

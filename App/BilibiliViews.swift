@@ -381,12 +381,16 @@ struct BilibiliActionBar: View {
                 #if !os(tvOS)
                 if let url = BilibiliAPI.pageURL(bvid: bvid) {
                     ShareLink(item: url) {
+                        #if os(iOS)
+                        WatchPlateLabel(symbol: "square.and.arrow.up", caption: L10n.text("Share"))
+                        #else
                         VStack(spacing: 4) {
                             Image(systemName: "square.and.arrow.up").font(.title3)
                             Text(L10n.text("Share")).font(.caption).lineLimit(1)
                         }
                         .frame(minWidth: 56).padding(.vertical, 6).padding(.horizontal, 4)
                         .contentShape(Rectangle())
+                        #endif
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("bilibili.share")
@@ -431,13 +435,19 @@ struct BilibiliActionBar: View {
 
     private func action(_ symbol: String, on: Bool, count: Int?, title: String, _ run: @escaping @MainActor () async -> Void) -> some View {
         Button { Task { await run() } } label: {
+            let caption = count.map { $0 > 0 ? BilibiliAPI.count($0) : title } ?? title
+            #if os(iOS)
+            // The iPad's row: the same glass plates as the iPhone's Bilibili page.
+            WatchPlateLabel(symbol: symbol, caption: caption, on: on, tint: BilibiliMark.pink)
+            #else
             VStack(spacing: 4) {
                 Image(systemName: on ? symbol + ".fill" : symbol).font(.title3)
                     .foregroundStyle(on ? AnyShapeStyle(BilibiliMark.pink) : AnyShapeStyle(.primary))
-                Text(count.map { $0 > 0 ? BilibiliAPI.count($0) : title } ?? title).font(.caption).monospacedDigit().lineLimit(1)
+                Text(caption).font(.caption).monospacedDigit().lineLimit(1)
             }
             .frame(minWidth: 56).padding(.vertical, 6).padding(.horizontal, 4)
             .contentShape(Rectangle())
+            #endif
         }
         #if os(tvOS)
         .controlButton()
@@ -463,20 +473,79 @@ struct BilibiliCommentsView: View {
     @State private var loading = false
     @State private var error: String?
     @State private var replies: [Int: (list: [BilibiliAPI.Comment], page: Int, more: Bool)] = [:]
+    /// The page's few comments: the first one written shows there, and a deleted one leaves.
+    private let hot: Binding<[BilibiliAPI.Comment]>?
+    @State private var writer: BilibiliCommentWriter
+    @State private var showsSignIn = false
+    @State private var deleting: BilibiliAPI.Comment?
+    #if os(tvOS)
+    @State private var showsWriting = false
+    #else
+    @FocusState private var writing: Bool
+    #endif
+
+    init(aid: Int, total: Int, cover: URL? = nil, coverHeaders: [String: String] = [:], hot: Binding<[BilibiliAPI.Comment]>? = nil) {
+        self.aid = aid; self.total = total; self.cover = cover; self.coverHeaders = coverHeaders; self.hot = hot
+        _writer = State(initialValue: BilibiliCommentWriter(aid: aid))
+    }
+
+    /// Everything around writing that is the same on each device.
+    private func writes(_ page: some View) -> some View {
+        page
+            .task { writer.readSender() }
+            .confirmationDialog(L10n.text("Delete this comment?"), isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                                titleVisibility: .visible, presenting: deleting) { comment in
+                Button(L10n.text("Delete"), role: .destructive) { Task { await delete(comment) } }
+            } message: { _ in Text(L10n.text("It is deleted on Bilibili too.")) }
+            #if os(tvOS)
+            .fullScreenCover(isPresented: $showsSignIn, onDismiss: writer.readSender) { NavigationStack { BilibiliAccountView() } }
+            .fullScreenCover(isPresented: $showsWriting, onDismiss: { writer.target = nil }) { BilibiliTVCommentWriting(writer: writer, done: took) }
+            #else
+            .sheet(isPresented: $showsSignIn, onDismiss: writer.readSender) { NavigationStack { BilibiliAccountView() } }
+            #endif
+    }
+
+    private func reply(_ comment: BilibiliAPI.Comment, in root: BilibiliAPI.Comment) {
+        guard writer.sender != nil else { showsSignIn = true; return }
+        withAnimation(ContinuousMotion.settle) { writer.target = .init(root: root, to: comment); writer.failure = nil }
+        #if os(tvOS)
+        showsWriting = true
+        #else
+        writing = true
+        #endif
+    }
+    private func deletion(_ comment: BilibiliAPI.Comment) -> (() -> Void)? { writer.isMine(comment) ? { deleting = comment } : nil }
+    private func delete(_ comment: BilibiliAPI.Comment) async {
+        guard await writer.delete(comment) else { return }
+        withAnimation(ContinuousMotion.rows) { comments.removeAll { $0.id == comment.id } }
+        hot?.wrappedValue.removeAll { $0.id == comment.id }
+    }
+    /// A comment of the viewer's own comes first; a reply is already in its thread.
+    private func took(_ comment: BilibiliAPI.Comment) {
+        guard writer.posted.contains(where: { $0.id == comment.id }) else { return }
+        withAnimation(ContinuousMotion.rows) { comments.insert(comment, at: 0) }
+        if let hot, hot.wrappedValue.isEmpty { hot.wrappedValue = [comment] }
+    }
+    private func thread(_ comment: BilibiliAPI.Comment) -> [BilibiliAPI.Comment] { writer.thread(comment, read: replies[comment.id]?.list ?? comment.replies) }
+    private func hasMore(_ comment: BilibiliAPI.Comment) -> Bool {
+        replies[comment.id].map(\.more) ?? (comment.replyCount > comment.replies.count)
+    }
+    /// A comments page that can't be read (closed under this video) can't be written on either.
+    private var closed: Bool { error != nil && comments.isEmpty }
+    private var count: Int { max(0, total + writer.added) }
 
     var body: some View {
         #if os(tvOS)
-        tvBody.task(id: newest) {
-            comments = []; next = nil; ended = false; replies = [:]; error = nil
-            await load()
+        writes(tvBody).task(id: newest) {
+            await reload()
         }
         #elseif os(macOS)
-        macBody.task(id: newest) {
-            comments = []; next = nil; ended = false; replies = [:]; error = nil
-            await load()
+        writes(macBody).task(id: newest) {
+            await reload()
         }
         #else
-        NavigationStack {
+        writes(NavigationStack {
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     Picker(L10n.text("Order"), selection: $newest) {
@@ -502,6 +571,14 @@ struct BilibiliCommentsView: View {
                 .frame(maxWidth: 900)
                 .frame(maxWidth: .infinity)
             }
+            .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !closed {
+                    BilibiliCommentBar(writer: writer, focus: $writing, signIn: { showsSignIn = true }) { show($0, proxy) }
+                        .frame(maxWidth: 868).padding(.horizontal, 16).padding(.vertical, 8)
+                }
+            }
+            }
             .navigationTitle(title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -512,17 +589,21 @@ struct BilibiliCommentsView: View {
                 #endif
             }
         }
-        #if os(macOS)
-        .frame(minWidth: 520, idealWidth: 640, minHeight: 560, idealHeight: 720)
-        #endif
+        )
         .task(id: newest) {
-            comments = []; next = nil; ended = false; replies = [:]; error = nil
-            await load()
+            await reload()
         }
         #endif
     }
 
-    private var title: String { total > 0 ? L10n.text("Comments (%@)", BilibiliAPI.count(total)) : L10n.text("Comments") }
+    private var title: String { count > 0 ? L10n.text("Comments (%@)", BilibiliAPI.count(count)) : L10n.text("Comments") }
+
+    #if !os(tvOS)
+    private func show(_ comment: BilibiliAPI.Comment, _ proxy: ScrollViewProxy) {
+        took(comment)
+        if comments.first?.id == comment.id { withAnimation(ContinuousMotion.rows) { proxy.scrollTo(comment.id, anchor: .top) } }
+    }
+    #endif
 
     #if os(tvOS)
     /// Apple TV: a full-screen list over the frosted cover, as Bilibili's TV clients show comments. Every comment and
@@ -541,6 +622,15 @@ struct BilibiliCommentsView: View {
                     }
                     .focusSection()
                     Spacer(minLength: 0)
+                    if !closed {
+                        Button {
+                            if writer.sender == nil { showsSignIn = true } else { writer.target = nil; writer.failure = nil; showsWriting = true }
+                        } label: {
+                            Label(L10n.text(writer.sender == nil ? "Sign in to Bilibili to comment" : "Add a Comment"), systemImage: "square.and.pencil")
+                        }
+                        .buttonStyle(BilibiliTVTabStyle(selected: false, compact: true))
+                        .accessibilityIdentifier("bilibili.comment.write")
+                    }
                 }
                 .padding(.horizontal, 24).padding(.bottom, 10)
                 ForEach(comments) { comment in
@@ -568,15 +658,16 @@ struct BilibiliCommentsView: View {
 
     @ViewBuilder private func tvThread(_ comment: BilibiliAPI.Comment) -> some View {
         let loaded = replies[comment.id]
-        let shown = loaded?.list ?? comment.replies
-        let more = loaded == nil ? comment.replyCount > shown.count : loaded?.more == true
-        // Pressing a comment shows its replies, as its replies row does.
-        Button { if more { Task { await loadReplies(comment) } } } label: { tvLine(comment, small: false) }
+        let shown = thread(comment)
+        let more = hasMore(comment)
+        // Pressing a comment shows its replies, as its replies row does; with none left to show, it answers it.
+        Button { if more { Task { await loadReplies(comment) } } else { reply(comment, in: comment) } } label: { tvLine(comment, small: false) }
             .buttonStyle(BilibiliTVRowStyle())
+            .contextMenu { tvMenu(comment, in: comment) }
             .accessibilityIdentifier("bilibili.comments.row")
-        ForEach(shown) { reply in
-            Button {} label: { tvLine(reply, small: true) }
-                .buttonStyle(BilibiliTVRowStyle()).padding(.leading, 76)
+        ForEach(shown) { answer in
+            Button { reply(answer, in: comment) } label: { tvLine(answer, small: true) }
+                .buttonStyle(BilibiliTVRowStyle()).contextMenu { tvMenu(answer, in: comment) }.padding(.leading, 76)
         }
         if more {
             Button { Task { await loadReplies(comment) } } label: {
@@ -586,6 +677,11 @@ struct BilibiliCommentsView: View {
             }
             .buttonStyle(BilibiliTVRowStyle(compact: true)).padding(.leading, 76)
         }
+    }
+
+    @ViewBuilder private func tvMenu(_ comment: BilibiliAPI.Comment, in root: BilibiliAPI.Comment) -> some View {
+        Button { reply(comment, in: root) } label: { Label(L10n.text("Reply"), menuIcon: "text.bubble") }
+        if let delete = deletion(comment) { Button(role: .destructive, action: delete) { Label(L10n.text("Delete"), menuIcon: "trash") } }
     }
 
     private func tvLine(_ comment: BilibiliAPI.Comment, small: Bool) -> some View {
@@ -613,13 +709,24 @@ struct BilibiliCommentsView: View {
     #if os(macOS)
     /// The Mac: a dark sheet over a blur of the video's cover, as the video page. The count and the order stay at the
     /// top; each comment is its own block with its replies on a glass plate under it, and the list loads on as it ends.
-    private var macBody: some View {
+    @ViewBuilder private var macBody: some View {
+        let backdrop = BilibiliMacSheetBackdrop(cover: cover, headers: coverHeaders)
+        if #available(macOS 26, *) {
+            macContent.presentationBackground { backdrop }
+        } else {
+            // As in the reader's Contents sheet, keep the window at the content's ideal size and the backdrop
+            // inside it. On macOS 15 the sheet otherwise loops updating its constraints until AppKit aborts (#7039).
+            macContent.fixedSize().background { backdrop }
+        }
+    }
+
+    private var macContent: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 18) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L10n.text("Comments")).font(.system(size: 26, weight: .bold))
-                    if total > 0 {
-                        Text(BilibiliAPI.count(total)).font(.system(size: 13, weight: .medium)).monospacedDigit().opacity(0.6)
+                    if count > 0 {
+                        Text(BilibiliAPI.count(count)).font(.system(size: 13, weight: .medium)).monospacedDigit().opacity(0.6)
                     }
                 }
                 Spacer(minLength: 0)
@@ -649,6 +756,7 @@ struct BilibiliCommentsView: View {
                 .accessibilityLabel(L10n.text("Done"))
             }
             .padding(.horizontal, 28).padding(.top, 24).padding(.bottom, 16)
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
                     ForEach(comments) { comment in
@@ -669,22 +777,26 @@ struct BilibiliCommentsView: View {
                 .padding(.horizontal, 28).padding(.top, 6).padding(.bottom, 28)
             }
             .scrollIndicators(.automatic)
+            if !closed {
+                BilibiliCommentBar(writer: writer, focus: $writing, signIn: { showsSignIn = true }) { show($0, proxy) }
+                    .padding(.horizontal, 28).padding(.top, 10).padding(.bottom, 22)
+            }
+            }
         }
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
         .frame(minWidth: 520, idealWidth: 680, minHeight: 560, idealHeight: 760)
-        .presentationBackground { BilibiliMacSheetBackdrop(cover: cover, headers: coverHeaders) }
     }
 
     @ViewBuilder private func macThread(_ comment: BilibiliAPI.Comment) -> some View {
         let loaded = replies[comment.id]
-        let shown = loaded?.list ?? comment.replies
-        let more = loaded == nil ? comment.replyCount > shown.count : loaded?.more == true
+        let shown = thread(comment)
+        let more = hasMore(comment)
         VStack(alignment: .leading, spacing: 12) {
-            macLine(comment, avatar: 40, text: 15)
+            macLine(comment, in: comment, avatar: 40, text: 15)
             if !shown.isEmpty || more {
                 VStack(alignment: .leading, spacing: 14) {
-                    ForEach(shown) { macLine($0, avatar: 24, text: 13.5) }
+                    ForEach(shown) { macLine($0, in: comment, avatar: 24, text: 13.5) }
                     if more {
                         Button { Task { await loadReplies(comment) } } label: {
                             HStack(spacing: 5) {
@@ -705,7 +817,7 @@ struct BilibiliCommentsView: View {
         }
     }
 
-    private func macLine(_ comment: BilibiliAPI.Comment, avatar: CGFloat, text: CGFloat) -> some View {
+    private func macLine(_ comment: BilibiliAPI.Comment, in root: BilibiliAPI.Comment, avatar: CGFloat, text: CGFloat) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Color.clear.frame(width: avatar, height: avatar)
                 .overlay { PosterImage(url: comment.face, headers: Bilibili.imageHeaders, symbol: "person.fill") }
@@ -722,10 +834,16 @@ struct BilibiliCommentsView: View {
                 }
                 Text(comment.text).font(.system(size: text)).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true).selectable()
+                BilibiliCommentActions(comment: comment, reply: { reply(comment, in: root) }, delete: deletion(comment))
             }
         }
     }
     #endif
+
+    private func reload() async {
+        comments = writer.posted; next = nil; ended = false; replies = [:]; error = nil
+        await load()
+    }
 
     private func load() async {
         guard !loading, !ended else { return }
@@ -734,7 +852,7 @@ struct BilibiliCommentsView: View {
         do {
             let page = try await BilibiliAPI.comments(aid: aid, newest: newest, cursor: next)
             let known = Set(comments.map(\.id))
-            comments += page.comments.filter { !known.contains($0.id) }
+            comments += page.comments.filter { !known.contains($0.id) && !writer.deleted.contains($0.id) }
             next = page.next; ended = page.next == nil
         } catch {
             if !(error is CancellationError) { self.error = error.localizedDescription }
@@ -751,12 +869,14 @@ struct BilibiliCommentsView: View {
     @ViewBuilder private func row(_ comment: BilibiliAPI.Comment) -> some View {
         let loaded = replies[comment.id]
         VStack(alignment: .leading, spacing: 10) {
-            BilibiliCommentRow(comment: comment)
-            let shown = loaded?.list ?? comment.replies
-            if !shown.isEmpty || comment.replyCount > 0 {
+            BilibiliCommentRow(comment: comment, reply: { reply(comment, in: comment) }, delete: deletion(comment))
+            let shown = thread(comment)
+            if !shown.isEmpty || hasMore(comment) {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(shown) { BilibiliCommentRow(comment: $0, small: true) }
-                    if loaded == nil ? comment.replyCount > shown.count : loaded?.more == true {
+                    ForEach(shown) { answer in
+                        BilibiliCommentRow(comment: answer, small: true, reply: { reply(answer, in: comment) }, delete: deletion(answer))
+                    }
+                    if hasMore(comment) {
                         Button(loaded == nil ? L10n.text("%@ replies", BilibiliAPI.count(comment.replyCount)) : L10n.text("More Replies")) {
                             Task { await loadReplies(comment) }
                         }
@@ -784,6 +904,8 @@ struct BilibiliCommentsView: View {
 private struct BilibiliCommentRow: View {
     let comment: BilibiliAPI.Comment
     var small = false
+    let reply: () -> Void
+    var delete: (() -> Void)?
     var body: some View {
         #if os(iOS)
         phone
@@ -806,10 +928,7 @@ private struct BilibiliCommentRow: View {
                     Text(comment.date, format: .dateTime.year().month().day()).font(.caption).foregroundStyle(.tertiary)
                 }
                 Text(comment.text).font(small ? .subheadline : .body).fixedSize(horizontal: false, vertical: true).selectable()
-                if comment.likes > 0 {
-                    Label(BilibiliAPI.count(comment.likes), systemImage: "hand.thumbsup").font(.caption).monospacedDigit()
-                        .foregroundStyle(.secondary).labelStyle(.titleAndIcon)
-                }
+                BilibiliCommentActions(comment: comment, reply: reply, delete: delete)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -892,6 +1011,15 @@ struct BilibiliRelatedRow: View {
 
 /// A Bilibili video as its site shows one: the 16:9 cover, two lines of title, and its length and UP主.
 struct BilibiliVideoTile: View {
+    /// The tiles' grid: two or more across, as Bilibili's own apps show them.
+    static var columns: [GridItem] {
+        #if os(macOS)
+        [GridItem(.adaptive(minimum: 220), spacing: 18, alignment: .top)]
+        #else
+        [GridItem(.adaptive(minimum: 160), spacing: DiscoverLayout.spacing, alignment: .top)]
+        #endif
+    }
+
     let video: Video
     /// A live room: marked as live on its cover.
     var live = false
@@ -903,6 +1031,7 @@ struct BilibiliVideoTile: View {
         VStack(alignment: .leading, spacing: 7) {
             cover(corner: 12)
                 .overlay { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.1), lineWidth: 0.5) }
+                .zoomCover(cornerRadius: 12)
             VStack(alignment: .leading, spacing: 3) {
                 Text(video.displayName).font(.system(size: DiscoverLayout.caption, weight: .medium)).foregroundStyle(.primary)
                     .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
@@ -1003,12 +1132,18 @@ struct BilibiliShelves: View {
     let ready: Bool
     /// The Bilibili login the page loaded with: signing in or out reloads the rows with the account's or without (#3858).
     var login = ""
+    /// Asked when the recommendations are refreshed, so the page can go back to the top (#7491).
+    var onRefresh: (() -> Void)? = nil
+    /// Raised by the page's pull to refresh: the rows are asked again with the recommendations below them.
+    var refreshToken = 0
     let open: (String) -> Void
     private struct Shelf: Identifiable { let id: String; let title: String; var videos: [Video] }
     @State private var shelves: [Shelf] = []
     /// The login `shelves` were loaded with.
     @State private var loadedLogin: String?
     @State private var live: [BilibiliAPI.LiveNow] = []
+    /// While a refresh is running, so the button says so and cannot be asked twice.
+    @State private var refreshing = false
 
     var body: some View {
         #if os(tvOS)
@@ -1039,12 +1174,13 @@ struct BilibiliShelves: View {
                     .accessibilityIdentifier("bilibili.shelf." + item.id)
                 }
             }
-            if !shelves.filter({ !$0.videos.isEmpty }).isEmpty || !live.isEmpty {
-                WatchNowPhoneHeading(title: L10n.text("Recommendations"))
+            if !shelves.filter({ !$0.videos.isEmpty }).isEmpty || !live.isEmpty || refreshing {
+                recommendationsHeading
             }
         }
         .padding(.horizontal, -DiscoverLayout.gutter)
         .task(id: [ready ? "ready" : "", login]) { if ready { await load() } }
+        .onChange(of: refreshToken) { Task { await load(force: true) } }
         #endif
     }
 
@@ -1086,8 +1222,50 @@ struct BilibiliShelves: View {
     }
     #endif
 
+    #if !os(tvOS)
+    /// The recommendations' heading with a refresh beside it (#7491): the rows are asked again, and the page goes
+    /// back to the top, where the new ones are seen.
+    private var recommendationsHeading: some View {
+        HStack(spacing: 8) {
+            Text(L10n.text("Recommendations")).font(.system(size: DiscoverLayout.heading, weight: .semibold)).lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 8)
+            Button { refresh() } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 14, weight: .semibold))
+                    .rotationEffect(.degrees(refreshing ? 360 : 0))
+                    .animation(.easeInOut(duration: 0.6), value: refreshing)
+                    .frame(width: 28, height: 28)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .disabled(refreshing)
+            .accessibilityLabel(L10n.text("Refresh"))
+        }
+        .frame(height: DiscoverLayout.headingHeight, alignment: .top)
+        .padding(.horizontal, DiscoverLayout.gutter)
+    }
+    #endif
+
     private func load() async {
         guard shelves.isEmpty || loadedLogin != login else { return }
+        await load(force: false)
+    }
+
+    /// Asks the rows again (#7491): the page goes back to the top, and the rows are asked afresh.
+    private func refresh() {
+        guard !refreshing else { return }
+        refreshing = true
+        shelves = []; live = []
+        onRefresh?()
+        Task {
+            await load(force: true)
+            refreshing = false
+        }
+    }
+
+    /// Fills the rows. `force` asks them again even when they are already there, which is what a refresh does.
+    private func load(force: Bool) async {
         loadedLogin = login; live = []
         let signedIn = BilibiliAPI.signedIn
         var wanted: [(String, String)] = []
@@ -1104,6 +1282,57 @@ struct BilibiliShelves: View {
 }
 
 #if os(iOS)
+/// Bilibili's related videos down the column beside an iPad's player: the cover, and its words at its side.
+struct BilibiliRelatedList: View {
+    let bvid: String
+    let client: CatalogClient
+    @State private var videos: [Video]?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if videos?.isEmpty != true { Text(L10n.text("Related Videos")).font(.headline) }
+            LazyVStack(alignment: .leading, spacing: 14) {
+                if let videos {
+                    ForEach(videos) { video in
+                        RouteLink { CatalogDestination(video: video, client: client) } label: { row(video) }.cardButton()
+                    }
+                } else {
+                    ForEach(0..<8, id: \.self) { _ in
+                        HStack(alignment: .top, spacing: 12) {
+                            SkeletonBlock(cornerRadius: 10).frame(width: Self.cover, height: Self.cover * 9 / 16)
+                            VStack(alignment: .leading, spacing: 8) {
+                                SkeletonBlock(cornerRadius: 5).frame(height: 13)
+                                SkeletonBlock(cornerRadius: 5).frame(width: 90, height: 13)
+                            }
+                            .padding(.top, 4)
+                        }
+                    }
+                }
+            }
+        }
+        .animation(.smooth(duration: 0.3), value: videos == nil)
+        .task(id: bvid) { videos = (try? await BilibiliAPI.related(bvid: bvid)) ?? [] }
+    }
+
+    private static let cover: CGFloat = 158
+
+    private func row(_ video: Video) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Color.clear.frame(width: Self.cover, height: Self.cover * 9 / 16)
+                .overlay { PosterImage(url: video.poster, headers: video.posterHeaders) }
+                .posterClip(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.primary.opacity(0.1), lineWidth: 0.5) }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(video.displayName).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                    .lineLimit(3).multilineTextAlignment(.leading)
+                if !video.remarks.isEmpty { Text(video.remarks).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+}
+
 // MARK: iPhone's video page
 
 /// A Bilibili video's page under the iPhone's player, in the Apple TV page's order and manner: the title once, one quiet
@@ -1120,11 +1349,15 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
     let saved: Bool
     let toggleSaved: () -> Void
     let download: (() -> Void)?
+    /// Off where they have a column of their own, on an iPad in landscape (`BilibiliRelatedList`).
+    var showsRelated = true
     /// The page's notices: a playback that failed, details that didn't load.
     @ViewBuilder let status: Status
     @ViewBuilder let parts: Parts
     @State private var actions = BilibiliVideoActions()
     @State private var hotComments: [BilibiliAPI.Comment] = []
+    /// They were read, so there are comments to open even when nobody has written one.
+    @State private var hasComments = false
     @State private var choosingCoins = false
     @State private var showsComments = false
     @State private var showsSignIn = false
@@ -1150,18 +1383,18 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
             description
             status
             parts
-            if let state = actions.state, !hotComments.isEmpty { commentsCard(total: state.replies) }
-            BilibiliRelatedRow(bvid: bvid, client: client)
+            if let state = actions.state, hasComments { commentsCard(total: state.replies) }
+            if showsRelated { BilibiliRelatedRow(bvid: bvid, client: client) }
         }
         .animation(.smooth(duration: 0.3), value: actions.state)
         .task(id: bvid) {
             await actions.load(bvid)
             if let aid = actions.state?.aid, let page = try? await BilibiliAPI.comments(aid: aid, newest: false, cursor: nil) {
-                hotComments = Array(page.comments.prefix(3))
+                hotComments = Array(page.comments.prefix(3)); hasComments = true
             }
             #if DEBUG
             // `-qaOpenComments 1` opens the comments over the page once they are in, for screenshots.
-            if UserDefaults.standard.bool(forKey: "qaOpenComments"), !hotComments.isEmpty { showsComments = true }
+            if UserDefaults.standard.bool(forKey: "qaOpenComments"), hasComments { showsComments = true }
             #endif
         }
         .confirmationDialog(L10n.text("Coin"), isPresented: $choosingCoins, titleVisibility: .visible) {
@@ -1180,7 +1413,7 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
         // Over the page at half height, so the video keeps playing in view above them; up to full height to read on.
         .sheet(isPresented: $showsComments) {
             if let state = actions.state {
-                BilibiliCommentsView(aid: state.aid, total: state.replies)
+                BilibiliCommentsView(aid: state.aid, total: state.replies, hot: $hotComments)
                     .presentationDetents([.medium, .large])
                     .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             }
@@ -1210,7 +1443,7 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
         if state.duration > 0 { parts.append(Self.clock(state.duration)) }
         if state.views > 0 { parts.append(L10n.text("%@ views", BilibiliAPI.count(state.views))) }
         if state.danmaku > 0 { parts.append(L10n.text("%@ danmaku", BilibiliAPI.count(state.danmaku))) }
-        if let date = state.published { parts.append(date.formatted(.dateTime.year().month().day())) }
+        if let date = state.published { parts.append(date.formatted(.dateTime.year().month().day().locale(L10n.locale))) }
         return parts.joined(separator: " · ")
     }
 
@@ -1271,8 +1504,10 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
             Button(L10n.text("Like, Coin and Favorite")) { Task { await actions.triple() } }
             Button(saved ? L10n.text("Remove from Yingxia Favorites") : L10n.text("Add to Yingxia Favorites"), action: toggleSaved)
         }
-        // The row spans the page, its first and last plates a little inside its edges.
+        // The row spans the page, its first and last plates a little inside its edges; on an iPad's wider page they
+        // stay together at its start.
         .padding(.horizontal, -6)
+        .frame(maxWidth: 480)
     }
 
     /// Three lines of the description; a tap shows the rest. "More" sits at the end of the third line, over the faded
@@ -1350,6 +1585,8 @@ struct BilibiliPhoneVideoPage<Parts: View, Status: View>: View {
                             Text(first.text).font(.subheadline).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
                         }
                     }
+                } else {
+                    Text(L10n.text("No comments yet.")).font(.subheadline).foregroundStyle(.secondary)
                 }
             }
             .padding(14)
@@ -1405,6 +1642,8 @@ struct BilibiliMacVideoPage<Play: View, Parts: View, Status: View>: View {
     @State private var actions = BilibiliVideoActions()
     @State private var maker = BilibiliCreatorModel()
     @State private var hotComments: [BilibiliAPI.Comment] = []
+    /// They were read, so there are comments to open even when nobody has written one.
+    @State private var hasComments = false
     @State private var showsComments = false
     @State private var showsSignIn = false
 
@@ -1430,7 +1669,7 @@ struct BilibiliMacVideoPage<Play: View, Parts: View, Status: View>: View {
                     VStack(alignment: .leading, spacing: 30) {
                         status
                         if hasParts { parts }
-                        if !hotComments.isEmpty { commentsRow }
+                        if hasComments { commentsRow }
                         BilibiliRelatedRow(bvid: bvid, client: client)
                     }
                     .padding(.horizontal, MacHeroMetrics.gutter)
@@ -1445,15 +1684,15 @@ struct BilibiliMacVideoPage<Play: View, Parts: View, Status: View>: View {
         .task(id: bvid) {
             await actions.load(bvid)
             if let aid = actions.state?.aid, let page = try? await BilibiliAPI.comments(aid: aid, newest: false, cursor: nil) {
-                hotComments = Array(page.comments.prefix(12))
+                hotComments = Array(page.comments.prefix(12)); hasComments = true
             }
             // `-qaOpenComments 1` opens the comments over the page once they are in, for screenshots.
-            if UserDefaults.standard.bool(forKey: "qaOpenComments"), !hotComments.isEmpty { showsComments = true }
+            if UserDefaults.standard.bool(forKey: "qaOpenComments"), hasComments { showsComments = true }
         }
         .task(id: creator?.mid) { if let mid = creator?.mid { await maker.load(mid) } }
         .sheet(isPresented: $showsComments) {
             if let state = actions.state {
-                BilibiliCommentsView(aid: state.aid, total: state.replies, cover: cover, coverHeaders: coverHeaders)
+                BilibiliCommentsView(aid: state.aid, total: state.replies, cover: cover, coverHeaders: coverHeaders, hot: $hotComments)
             }
         }
         // Signed out, Like, Coin, Favorite and Follow open the account's sign-in, then the counts load again.
@@ -1498,7 +1737,7 @@ struct BilibiliMacVideoPage<Play: View, Parts: View, Status: View>: View {
         }
         if state.views > 0 { parts.append(L10n.text("%@ views", BilibiliAPI.count(state.views))) }
         if state.danmaku > 0 { parts.append(L10n.text("%@ danmaku", BilibiliAPI.count(state.danmaku))) }
-        if let date = state.published { parts.append(date.formatted(.dateTime.year().month().day())) }
+        if let date = state.published { parts.append(date.formatted(.dateTime.year().month().day().locale(L10n.locale))) }
         return parts.joined(separator: " · ")
     }
 
@@ -1610,6 +1849,10 @@ struct BilibiliMacVideoPage<Play: View, Parts: View, Status: View>: View {
                 .buttonStyle(.plain).foregroundStyle(.secondary)
                 .accessibilityLabel(L10n.text("All Comments")).accessibilityIdentifier("bilibili.comments.all")
             }
+            if hotComments.isEmpty {
+                Button { showsComments = true } label: { Text(L10n.text("No comments yet.")).font(.subheadline).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+            } else {
             // The rail's arrows and dragging: a mouse wheel can't scroll the cards sideways (#881).
             DiscoverRail {
                 LazyHStack(alignment: .top, spacing: 14) {
@@ -1621,6 +1864,7 @@ struct BilibiliMacVideoPage<Play: View, Parts: View, Status: View>: View {
                 }
                 // Room for the glass to swell under the pointer, as the related videos' rail leaves its tiles.
                 .padding(.vertical, 12)
+            }
             }
         }
     }
@@ -1712,6 +1956,8 @@ struct BilibiliTVVideoPage<Play: View, Parts: View, Status: View>: View {
     @State private var actions = BilibiliVideoActions()
     @State private var maker = BilibiliCreatorModel()
     @State private var hotComments: [BilibiliAPI.Comment] = []
+    /// They were read, so there are comments to open even when nobody has written one.
+    @State private var hasComments = false
     @State private var related: [Video] = []
     @State private var scrolled = false
     @State private var showsComments = false
@@ -1736,7 +1982,7 @@ struct BilibiliTVVideoPage<Play: View, Parts: View, Status: View>: View {
             LazyVStack(alignment: .leading, spacing: 60) {
                 hero.id("hero")
                 if hasParts { parts.padding(.horizontal, BilibiliTVMetrics.gutter).focusSection() }
-                if !hotComments.isEmpty { commentsRow }
+                if hasComments { commentsRow }
                 if !related.isEmpty { relatedRow }
             }
             .padding(.bottom, 90)
@@ -1751,13 +1997,13 @@ struct BilibiliTVVideoPage<Play: View, Parts: View, Status: View>: View {
             async let suggested = BilibiliAPI.related(bvid: bvid)
             await actions.load(bvid)
             if let aid = actions.state?.aid, let page = try? await BilibiliAPI.comments(aid: aid, newest: false, cursor: nil) {
-                hotComments = Array(page.comments.prefix(12))
+                hotComments = Array(page.comments.prefix(12)); hasComments = true
             }
             related = (try? await suggested) ?? []
         }
         .task(id: creator?.mid) { if let mid = creator?.mid { await maker.load(mid) } }
         .fullScreenCover(isPresented: $showsComments) {
-            if let state = actions.state { BilibiliCommentsView(aid: state.aid, total: state.replies, cover: cover, coverHeaders: coverHeaders) }
+            if let state = actions.state { BilibiliCommentsView(aid: state.aid, total: state.replies, cover: cover, coverHeaders: coverHeaders, hot: $hotComments) }
         }
         .fullScreenCover(isPresented: $showsDescription) { descriptionScreen }
         // Signed out, Like, Coin, Favorite and Follow open the sign-in screen; other notes float in at the top.
@@ -1788,7 +2034,7 @@ struct BilibiliTVVideoPage<Play: View, Parts: View, Status: View>: View {
         if state.duration > 0 { parts.append(BilibiliTVMetrics.clock(state.duration)) }
         if state.views > 0 { parts.append(L10n.text("%@ views", BilibiliAPI.count(state.views))) }
         if state.danmaku > 0 { parts.append(L10n.text("%@ danmaku", BilibiliAPI.count(state.danmaku))) }
-        if let date = state.published { parts.append(date.formatted(.dateTime.year().month().day())) }
+        if let date = state.published { parts.append(date.formatted(.dateTime.year().month().day().locale(L10n.locale))) }
         return parts.joined(separator: " · ")
     }
 
@@ -1971,6 +2217,10 @@ struct BilibiliTVVideoPage<Play: View, Parts: View, Status: View>: View {
         let total = actions.state?.replies ?? 0
         return row(total > 0 ? L10n.text("Comments (%@)", BilibiliAPI.count(total)) : L10n.text("Comments"), spacing: 32,
                    open: { showsComments = true }) {
+            if hotComments.isEmpty {
+                Button { showsComments = true } label: { Text(L10n.text("No comments yet.")).font(.system(size: 26)) }
+                    .buttonStyle(BilibiliTVPlateStyle(resting: true))
+            }
             ForEach(hotComments) { comment in
                 Button { showsComments = true } label: { BilibiliTVCommentCard(comment: comment) }
                     .buttonStyle(BilibiliTVPlateStyle(resting: true))

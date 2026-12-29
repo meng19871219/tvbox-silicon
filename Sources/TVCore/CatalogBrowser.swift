@@ -28,6 +28,9 @@ import Observation
     public private(set) var busy = false
     public private(set) var loaded = false
     public private(set) var error: String?
+    /// The failure is a cloud drive's missing or expired sign-in (`CloudFilesError.signInRequired`), kept beside
+    /// the words so the page can offer Cloud Drive Accounts, as a drive's folder page does (#8208).
+    public private(set) var errorNeedsDriveSignIn = false
     /// Appending a page keeps the shown videos in place, so it has its own state instead of `busy`.
     public private(set) var loadingMore = false
     public private(set) var moreError: String?
@@ -35,6 +38,8 @@ import Observation
     private var generation = 0
     /// Shown from another page (`seed`) until the first home load answers; that load then refreshes it in place.
     private var seeded = false
+    /// The load running now refreshes the seeded covers in place.
+    private var refreshing = false
     private var pending: Task<CatalogPage, Error>?
     private var pendingCategories: Task<CatalogPage, Error>?
     private var pendingMore: Task<CatalogPage, Error>?
@@ -49,6 +54,15 @@ import Observation
         loadingMore = false; moreError = nil
         if busy { loaded = false }
         busy = false
+        if refreshing { owesRefresh() }
+    }
+
+    /// A refresh of the seeded covers was cut short: the next home load runs in place too. As an ordinary one it emptied
+    /// the list, so coming back from a video loaded the page again from the top (#8669).
+    private func owesRefresh() {
+        refreshing = false; seeded = true
+        // It may have been asking for the first category already, for a home without videos.
+        request = .home; category = ""; filters = [:]
     }
 
     public func load(_ request: Request, client: CatalogClient) async {
@@ -117,8 +131,9 @@ import Observation
         let current = generation
         let refreshing = seeded && request == .home && !videos.isEmpty
         seeded = false
+        self.refreshing = refreshing
         self.request = request
-        busy = !refreshing; loaded = false; error = nil
+        busy = !refreshing; loaded = false; error = nil; errorNeedsDriveSignIn = false
         loadingMore = false; moreError = nil
         switch request {
         case .home: category = ""; query = ""; page = 1; filters = [:]
@@ -126,7 +141,12 @@ import Observation
             self.category = category ?? ""; self.query = query; self.page = page; self.filters = filters
         }
         if !refreshing { videos = []; pageCount = 1; coverRatio = nil }
-        defer { if generation == current { pending = nil; busy = false; if !Task.isCancelled { loaded = true } } }
+        defer {
+            if generation == current {
+                pending = nil; busy = false
+                if !Task.isCancelled { loaded = true; self.refreshing = false } else if refreshing { owesRefresh() }
+            }
+        }
         func perform(_ request: Request) async throws -> CatalogPage {
             let task = Task { try await fetch(request) }
             pending = task
@@ -157,7 +177,10 @@ import Observation
         } catch {
             guard generation == current, !Task.isCancelled else { return }
             Diagnostics.shared.failure("catalog", "\(request == .home ? "home" : "list") \(context)", error)
-            if !refreshing { self.error = ErrorPresentation.reason(for: error) }
+            if !refreshing {
+                self.error = ErrorPresentation.reason(for: error)
+                if case CloudFilesError.signInRequired = error { errorNeedsDriveSignIn = true }
+            }
         }
     }
 

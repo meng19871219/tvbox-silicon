@@ -1,6 +1,6 @@
 import Foundation
 
-public struct Category: Identifiable, Sendable {
+public struct Category: Identifiable, Sendable, Codable {
     public let id: String
     public let name: String
     /// The source's filters for this category (TVBox `filters`), such as 类型, 地区 or 年份, in its order.
@@ -24,8 +24,8 @@ extension Category {
 
 /// One of a category's filters: a group of values (TVBox `{key, name, init, value: [{n, v}]}`) of which the chosen one
 /// goes to the source's category request in `extend`, under `key`.
-public struct CategoryFilter: Identifiable, Hashable, Sendable {
-    public struct Option: Hashable, Sendable {
+public struct CategoryFilter: Identifiable, Hashable, Sendable, Codable {
+    public struct Option: Hashable, Sendable, Codable {
         public let name: String
         public let value: String
         public init(name: String, value: String) { self.name = name; self.value = value }
@@ -79,6 +79,56 @@ public struct CategoryFilter: Identifiable, Hashable, Sendable {
         Dictionary(filters.map { ($0.key, $0.initial) }, uniquingKeysWith: { first, _ in first })
     }
 }
+
+/// The last filter choices picked in a category (#10339), kept per source and category so the bar can offer
+/// them back in one tap instead of picking 类型, 地区 and 年份 again every visit. A category still opens on
+/// its initial choices; nothing is applied until the viewer asks. Resetting doesn't erase the memory.
+public enum CategoryFilterMemory {
+    public static let key = "categoryFilters.lastUsed"
+    /// Categories remembered; beyond this the ones picked longest ago go, so the store stays small.
+    static let limit = 100
+
+    /// `choices` kept to what `filters` still offer, over their initial values.
+    public static func validated(_ choices: [String: String], for filters: [CategoryFilter]) -> [String: String] {
+        var result = CategoryFilter.initialChoices(filters)
+        for filter in filters {
+            if let value = choices[filter.key], filter.options.contains(where: { $0.value == value }) {
+                result[filter.key] = value
+            }
+        }
+        return result
+    }
+
+    /// Remembers a picked set, unless it is the initial one.
+    public static func save(_ choices: [String: String], for filters: [CategoryFilter], scope: String,
+                            defaults: UserDefaults = .standard) {
+        let kept = validated(choices, for: filters)
+        guard kept != CategoryFilter.initialChoices(filters) else { return }
+        var all = load(defaults).filter { $0.scope != scope }
+        all.append(Saved(scope: scope, choices: kept))
+        all.removeFirst(max(0, all.count - limit))
+        if let data = try? JSONEncoder().encode(all) { defaults.set(data, forKey: key) }
+    }
+
+    /// The remembered set for a category, validated against what it offers now; nil when there is none or
+    /// it no longer differs from the initial choices.
+    public static func last(for filters: [CategoryFilter], scope: String,
+                            defaults: UserDefaults = .standard) -> [String: String]? {
+        guard let saved = load(defaults).last(where: { $0.scope == scope }) else { return nil }
+        let kept = validated(saved.choices, for: filters)
+        return kept == CategoryFilter.initialChoices(filters) ? nil : kept
+    }
+
+    /// Oldest first.
+    private struct Saved: Codable {
+        let scope: String
+        let choices: [String: String]
+    }
+    private static func load(_ defaults: UserDefaults) -> [Saved] {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([Saved].self, from: $0) } ?? []
+    }
+}
+
 public struct Episode: Identifiable, Hashable, Sendable, Codable {
     public let id: String
     public let name: String
@@ -151,16 +201,57 @@ public struct Video: Identifiable, Hashable, Sendable, Codable {
     /// The source's tag → category-id map (`vod_tag_ids: "羞耻:12,OL:35"`): a detail page's capsule for such a tag
     /// opens the source's own category, which lists the tag's titles in full, instead of a global search (#3645).
     public let tagIDs: [String: String]?
+    /// How long it runs, in minutes, when the source says (`vod_duration`, #7409): a trailer and the feature
+    /// itself are told apart on the search page without opening either.
+    public let durationMinutes: Int?
     public init(id: String, name: String, poster: URL? = nil, posterHeaders: [String: String] = [:], year: String? = nil,
                 remarks: String = "", synopsis: String = "", episodes: [Episode] = [], category: String? = nil, action: String? = nil,
-                credits: [VideoCredit]? = nil, doubanID: String? = nil, tagIDs: [String: String]? = nil) {
+                credits: [VideoCredit]? = nil, doubanID: String? = nil, tagIDs: [String: String]? = nil,
+                durationMinutes: Int? = nil) {
         self.id = id; self.name = name; self.poster = poster; self.posterHeaders = posterHeaders
         self.year = year; self.remarks = remarks; self.synopsis = synopsis; self.episodes = episodes; self.category = category
         self.action = action; self.credits = credits; self.doubanID = doubanID; self.tagIDs = tagIDs
+        self.durationMinutes = durationMinutes
+    }
+    /// `vod_duration` as minutes: a bare number is minutes, `1:42:10` and `42:10` are clock time, and
+    /// `102分钟` / `1小时42分` say it in words. Anything else, and nothing, is nil.
+    static func durationMinutes(_ text: String) -> Int? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty else { return nil }
+        // Past ten hours a bare number is more likely seconds, or no length at all.
+        if let minutes = Int(value) { return (1...600).contains(minutes) ? minutes : nil }
+        let clock = value.split(separator: ":").map { Int($0) }
+        if clock.count == 2 || clock.count == 3, clock.allSatisfy({ $0 != nil }) {
+            let parts = clock.compactMap { $0 }
+            guard parts.allSatisfy({ (0...600).contains($0) }) else { return nil }
+            let minutes = parts.count == 3 ? parts[0] * 60 + parts[1] : parts[0]
+            return minutes > 0 ? minutes : nil
+        }
+        var rest = value, total = 0
+        for (unit, scale) in [("小时", 60), ("小時", 60), ("时", 60), ("時", 60), ("h", 60), ("分钟", 1), ("分鐘", 1), ("分", 1), ("min", 1), ("m", 1)] {
+            guard let range = rest.range(of: unit) else { continue }
+            let head = rest[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            guard let amount = Int(head), (0...600).contains(amount) else { return nil }
+            total += amount * scale
+            rest = String(rest[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if rest.isEmpty { break }
+        }
+        return total > 0 && rest.isEmpty ? total : nil
     }
     /// A folder of a drive source (AList, 小雅 and other cloud-drive spiders tag it `vod_tag: "folder"`). As in
     /// TVBox it opens as a listing of its own (the category request with the folder's id), not as details.
     public var isFolder: Bool { category?.split(separator: ",").contains("folder") ?? false }
+    /// The source's tags a detail page shows, each once: the listing's, then those only the detail answer has. Many
+    /// sources give them only there, and a page opened from history or a favorite may have no others (#4696). Sources
+    /// separate them with commas, slashes or 、, and type_name often repeats a vod_class tag. The `folder` marker of a
+    /// drive isn't one.
+    public func tags(with detail: Video?) -> [String] {
+        var seen = Set<String>()
+        return [category, detail?.category].compactMap { $0 }
+            .flatMap { $0.split(whereSeparator: { ",，/、|".contains($0) }) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0 != "folder" && seen.insert($0).inserted }
+    }
     /// Whether this names a title, rather than a list (a folder) or a plugin setting (`action`). An index source's
     /// titles are searched for across sources; its lists and settings open, as TVBox runs `Spider.action` before
     /// anything else (a drive source's 网盘配置 had searched for its own name).
@@ -187,7 +278,7 @@ public struct Video: Identifiable, Hashable, Sendable, Codable {
         guard self.poster == nil, let poster else { return self }
         return Video(id: id, name: name, poster: poster, posterHeaders: headers ?? [:], year: year,
                      remarks: remarks, synopsis: synopsis, episodes: episodes, category: category, action: action,
-                     credits: credits, doubanID: doubanID, tagIDs: tagIDs)
+                     credits: credits, doubanID: doubanID, tagIDs: tagIDs, durationMinutes: durationMinutes)
     }
     /// This video under the ID its page was opened with. A plugin that lists a title as folders (a drive aggregator's
     /// movie, its drives, its shares) answers a share's details with the movie's own `vod_id`, and asking for that ID
@@ -197,7 +288,7 @@ public struct Video: Identifiable, Hashable, Sendable, Codable {
         guard openedID != id, !openedID.isEmpty else { return self }
         return Video(id: openedID, name: name, poster: poster, posterHeaders: posterHeaders, year: year, remarks: remarks,
                      synopsis: synopsis, episodes: episodes, category: category, action: action, credits: credits,
-                     doubanID: doubanID, tagIDs: tagIDs)
+                     doubanID: doubanID, tagIDs: tagIDs, durationMinutes: durationMinutes)
     }
     public init?(json: [String: JSONValue], origin: URL) {
         guard let id = json["vod_id"]?.string, !id.isEmpty else { return nil }
@@ -218,6 +309,7 @@ public struct Video: Identifiable, Hashable, Sendable, Codable {
         doubanID = ["vod_douban_id", "douban_id", "vod_douban_url", "douban_url"].lazy
             .compactMap { json[$0]?.string.flatMap(DoubanRating.subjectID) }.first
         tagIDs = Self.tagIDs(json["vod_tag_ids"]?.string ?? "")
+        durationMinutes = Self.durationMinutes(json["vod_duration"]?.string ?? "")
         let flags = (json["vod_play_from"]?.string ?? "").components(separatedBy: "$$$")
         var groups: [[Episode]] = []
         for (groupIndex, group) in (json["vod_play_url"]?.string ?? "").components(separatedBy: "$$$").enumerated() {
@@ -227,7 +319,9 @@ public struct Video: Identifiable, Hashable, Sendable, Codable {
                 let parts = item.split(separator: "$", maxSplits: 1).map(String.init)
                 episodes.append(Episode(id: "\(groupIndex)-\(index)", name: parts.count == 2 ? HTMLText.name(parts[0]) : L10n.text("Play"), address: parts.last ?? item, flag: flag, videoID: id))
             }
-            groups.append(episodes)
+            // A line listed in neither direction (E01, E08, …) is put in episode-number order (#7550);
+            // ascending and newest-first lines keep the source's order.
+            groups.append(EpisodeLabels.inNumberOrder(episodes))
         }
         // Collection APIs often list a web player group (".../share/<id>") before the m3u8 group of the
         // same episodes, so groups of direct media come first and are what playback starts with.
@@ -468,6 +562,10 @@ public struct CatalogClient: Sendable {
         try await EmbeddedJarHost.shared.warm(site: site, jarURL: plugin, http: http, configurationOrigin: origin)
     }
 
+    /// A feed script's answer (`FeedScript`), from the runtime a video source's would come from. It isn't one of the
+    /// viewer's video sources, so nothing is recorded about its health.
+    func scriptAnswer(_ params: [String: String]) async throws -> [String: JSONValue] { try await perform(params) }
+
     /// A Python or JavaScript source reads drive sign-ins through `ENV`, and gets only those its subscription was
     /// allowed (`DriveAccess`). When it read one the viewer hasn't answered for, the viewer is asked; once allowed,
     /// the call runs again with the sign-in, once.
@@ -689,10 +787,15 @@ public struct CatalogClient: Sendable {
         default: return ["filters": String(decoding: data, as: UTF8.self)]
         }
     }
-    public func detail(_ id: String, cached: Bool = false) async throws -> Video {
+    /// The details kept when the video was last played, for some hours.
+    public func storedDetail(_ id: String) -> Video? {
         let scope = EpisodeSkipSettings.scope(origin: origin, source: site.sourceKey, video: id)
-        if cached, let data = MediaCache.shared.data(for: "detail", kind: .catalog, scope: scope),
-           let video = try? JSONDecoder().decode(Video.self, from: data), video.id == id { return video }
+        guard let data = MediaCache.shared.data(for: "detail", kind: .catalog, scope: scope),
+              let video = try? JSONDecoder().decode(Video.self, from: data), video.id == id else { return nil }
+        return video
+    }
+    public func detail(_ id: String, cached: Bool = false) async throws -> Video {
+        if cached, let video = storedDetail(id) { return video }
         var json = try await request(["ac": "detail", "ids": id])
         if let list = json["list"]?.array {
             json["list"] = .array(list.map { item in
@@ -903,13 +1006,18 @@ public struct CatalogClient: Sendable {
         return try await sniff(plan, choice: choice, target: choice.address, headers: plan.headers, click: plan.click)
     }
 
-    private static let webDetectionError = TVError.unsupported(L10n.text("This source requires web video detection or additional parsing. Only resolved media URLs are supported."))
+    private static var webDetectionError: TVError { TVError.unsupported(L10n.text("This source requires web video detection or additional parsing. Only resolved media URLs are supported.")) }
     /// The sniffer ran and the 15 second clock ended with no playable address.
-    private static let sniffTimeoutError = TVError.unsupported(L10n.text("Video detection timed out before a playable address appeared."))
+    private static var sniffTimeoutError: TVError { TVError.unsupported(L10n.text("Video detection timed out before a playable address appeared.")) }
 
     private func playResolved(_ plan: PlaybackPlan, choice: PlaybackChoice) async throws -> Channel {
         let address = Self.unwrapPluginProxy(choice.address)
         if address.lowercased().hasPrefix("magnet:") { throw TVError.unsupported(L10n.text("This source returned a magnet link. Torrent playback is not supported.")) }
+        // A JavaScript source's own proxy address: its script answers with the playlist (SpiderPlayback).
+        if answersOwnProxy, let url = try? WebAddress.resolve(LoopbackPlaylist.normalize(address)), SpiderProxy.handles(url) {
+            return Channel(name: choice.name, group: plan.group, url: try await SpiderPlayback.shared.open(url, siteKey: site.sourceKey),
+                           headers: plan.headers, subtitles: plan.subtitles, skips: plan.skips)
+        }
         if Self.isPluginProxy(address), !Self.servesOwnProxy(address, catPaw: site.isCatPawOpen) {
             // A Bili JAR spider's proxy id: Yingxia's own Bilibili source plays the same video.
             if let id = Self.bilibiliProxyID(address), let bilibili = CloudSources.site(where: \.isBilibili) {

@@ -180,12 +180,62 @@ private let done = AgentEvent.finished(inputTokens: nil, outputTokens: nil)
         chat.send("Loop")
         await until { !chat.isRunning }
         #expect(tool.counter.count == AgentConversation.maxRounds)
-        #expect(client.requestCount == AgentConversation.maxRounds + 1)
+        // One more request after the budget, to answer in words; it called a tool again, so the loop stopped.
+        #expect(client.requestCount == AgentConversation.maxRounds + 2)
         #expect(chat.messages.last?.role == .assistant)
         #expect(chat.messages.last?.text.contains("\(AgentConversation.maxRounds)") == true)
         // Every call has its result, so the next message can go on.
         let wire = AgentConversation.wireMessages(chat.messages)
         #expect(wire.count == chat.messages.count)
+    }
+
+    @Test func runsAtMostMaxCallsPerRound() async {
+        let tool = FakeTool("app_state", .read)
+        let many = (0..<(AgentConversation.maxCallsPerRound + 2)).map { _ in call("app_state") }
+        let client = ScriptedClient([.events(many + [done]), .events([.text("Done."), done])])
+        let chat = conversation(client, [tool])
+        chat.send("Many")
+        await until { !chat.isRunning }
+        #expect(tool.counter.count == AgentConversation.maxCallsPerRound)
+        let results = chat.messages.filter { $0.role == .tool }
+        #expect(results.count == many.count)
+        #expect(results.filter { $0.text.contains("Not run") }.count == 2)
+        #expect(chat.messages.last?.text == "Done.")
+    }
+
+    @Test func spentBudgetLetsTheModelAnswer() async {
+        let tool = FakeTool("app_state", .read)
+        let round = { (0..<AgentConversation.maxCallsPerRound).map { _ in call("app_state") } + [done] }
+        let rounds = (AgentConversation.maxCalls + AgentConversation.maxCallsPerRound - 1) / AgentConversation.maxCallsPerRound
+        let turns = (0...rounds).map { _ in ScriptedClient.Turn.events(round()) } + [.events([.text("Summary"), done])]
+        let client = ScriptedClient(turns)
+        let chat = conversation(client, [tool])
+        chat.send("Everything")
+        await until { !chat.isRunning }
+        #expect(tool.counter.count == AgentConversation.maxCalls)
+        #expect(chat.messages.last?.text == "Summary")
+        #expect(client.requestCount == rounds + 2)
+        // The calls of the round after the budget all say why they didn't run.
+        let last = chat.messages.filter { $0.role == .tool }.suffix(AgentConversation.maxCallsPerRound)
+        #expect(last.allSatisfy { $0.text.contains("tool budget") })
+    }
+
+    @Test func wireShortensEarlierResults() {
+        let long = String(repeating: "源", count: 2000)
+        let messages = [
+            AgentMessage(role: .user, text: "List"),
+            AgentMessage(role: .assistant, text: "", toolCalls: [AgentToolCall(id: "a", name: "x", arguments: "{}")]),
+            AgentMessage(role: .tool, text: long, toolCallID: "a"),
+            AgentMessage(role: .assistant, text: "Here."),
+            AgentMessage(role: .user, text: "Again"),
+            AgentMessage(role: .assistant, text: "", toolCalls: [AgentToolCall(id: "b", name: "x", arguments: "{}")]),
+            AgentMessage(role: .tool, text: long, toolCallID: "b"),
+        ]
+        let wire = AgentConversation.wireMessages(messages)
+        #expect(wire[2].text.utf8.count <= AgentConversation.pastResultLimit)
+        #expect(wire[2].text.contains("earlier message"))
+        // This message's own results go whole.
+        #expect(wire[6].text == long)
     }
 
     @Test func stopCancelsStreamAndQuestion() async {
@@ -275,4 +325,26 @@ private let done = AgentEvent.finished(inputTokens: nil, outputTokens: nil)
         #expect(wire[2].toolCallID == "b")
         #expect(wire[3].toolCallID == "a" && wire[3].text == #"{"cancelled":true}"#)
     }
+}
+
+/// The exported chat (#8931) has both sides' words and what was found, and never a tool's JSON.
+@Test func exportedConversationLeavesToolsOut() throws {
+    let call = AgentToolCall(id: "1", name: "search_videos", arguments: #"{"query":"secret"}"#)
+    let messages = [
+        AgentMessage(role: .user, text: " Find a film \n"),
+        AgentMessage(role: .assistant, text: "Looking.", toolCalls: [call]),
+        AgentMessage(role: .tool, text: #"{"results":[]}"#, toolCallID: "1",
+                     cards: [AgentCard(id: "a", title: "Film", subtitle: "2024 · Source A", play: [:]), AgentCard(id: "b", title: "Film", subtitle: "2024 · Source A", play: [:])]),
+        AgentMessage(role: .assistant, text: "Here it is."),
+        AgentMessage(role: .user, text: "Thanks"),
+    ]
+    let turns = AgentTranscript.turns(messages, includesFound: true)
+    #expect(turns.map(\.isViewer) == [true, false, true])
+    #expect(turns[1].text == "Looking.\n\nHere it is.")
+    #expect(turns[1].found == ["Film · 2024 · Source A"])
+    let text = AgentTranscript.markdown(turns)
+    #expect(!text.contains("secret") && !text.contains("results"))
+    #expect(text.contains("- Film · 2024 · Source A"))
+    #expect(!AgentTranscript.markdown(AgentTranscript.turns(messages, includesFound: false)).contains("Source A"))
+    #expect(AgentTranscript.fileName(Date(timeIntervalSince1970: 0), timeZone: try #require(TimeZone(identifier: "UTC"))).hasSuffix(" 1970-01-01 0000.md"))
 }

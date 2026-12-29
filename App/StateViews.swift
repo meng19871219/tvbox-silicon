@@ -219,12 +219,23 @@ struct ErrorState: View {
     var goBack: (() -> Void)?
     var busy = false
     var backTitle = L10n.text("Back to sources")
+    /// The drive whose saved sign-in it refused (#8208): signing in again leads, opening that drive's row in Cloud Drive
+    /// Accounts, and Retry follows it.
+    var signInAgain: CloudProvider? = nil
 
     var body: some View {
-        StateMessage(symbol: symbol, title: title, message: message, tone: .problem, details: details, hasActions: retry != nil || alternate != nil || next != nil || goBack != nil) {
+        StateMessage(symbol: symbol, title: title, message: message, tone: .problem, details: details, hasActions: retry != nil || alternate != nil || next != nil || goBack != nil || signInAgain != nil) {
+            if let signInAgain {
+                RouteLink { CloudDriveView(expired: signInAgain) } label: {
+                    Label { Text(L10n.text("Sign In Again")) } icon: { MenuIcon.pageImage("person.crop.circle.badge.plus") }
+                        .padding(.horizontal, 12)
+                }
+                .controlButton(prominent: true)
+                .accessibilityIdentifier("state.signInAgain")
+            }
             if let retry {
-                Button(action: retry) { Label(L10n.text("Retry"), systemImage: "arrow.clockwise").padding(.horizontal, 12) }
-                    .controlButton(prominent: true).disabled(busy)
+                Button(action: retry) { Label(L10n.text("Retry"), systemImage: "arrow.clockwise").padding(.horizontal, signInAgain == nil ? 12 : 8) }
+                    .controlButton(prominent: signInAgain == nil).disabled(busy)
             }
             if let alternate {
                 Button(action: alternate.perform) { Label(alternate.title, systemImage: alternate.symbol).padding(.horizontal, 8) }
@@ -240,6 +251,9 @@ struct ErrorState: View {
         } footer: { EmptyView() }
         .appControlSize(.large)
         .frame(maxWidth: .infinity)
+        // Down from a page's header or filters reaches Retry, as it reaches EmptyResults' button:
+        // a source that failed to load on Apple TV left its Retry with no way to focus it (#9642).
+        .tvFocusSection()
         .accessibilityElement(children: .contain)
     }
 }

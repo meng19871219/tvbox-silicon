@@ -59,6 +59,20 @@ public enum SeasonTitles {
         return nil
     }
 
+    /// A title as shown while `line` is chosen: one video can hold every season as lines ("持械入宋：第二季" with a
+    /// 第3季 line), and its name still says the season it was opened under (#9058, #9360). When the line names another
+    /// season, the title is written for that one, the way it writes its own; otherwise it stays as it is.
+    public static func title(_ title: String, following line: String) -> String {
+        guard let lineSeason = parse(line).season, let own = parse(title).season, lineSeason != own else { return title }
+        return renamed(title, season: lineSeason) ?? title
+    }
+    /// The same where all of the video's lines are known: they count as its seasons only when one is the title's own.
+    /// Others are something else (servers S1, S2).
+    public static func title(_ title: String, following line: String, among lines: [String]) -> String {
+        guard let own = parse(title).season, lines.contains(where: { parse($0).season == own }) else { return title }
+        return Self.title(title, following: line)
+    }
+
     /// The seasons among a source's answer to `query(for:)`: titles that are this one without their season, one per
     /// season, in order. A title naming no season counts as the first. This video is always among them, in its own
     /// season's place.
@@ -74,6 +88,47 @@ public enum SeasonTitles {
             if bySeason[season] == nil { bySeason[season] = result }
         }
         return bySeason.keys.sorted().map { Found(season: $0, video: bySeason[$0]!) }
+    }
+
+    /// Finds the seasons of `video` on its source (#1066, #7743): one search of the title without its season; when
+    /// that answer lacks the next season, one more search by that season's own name; and each season below the
+    /// highest found that the answers skipped, three at a time (#1627). `search` runs one source search for the text
+    /// and returns its videos, so the title page, the player's 选集 and the tests share the same discovery. The
+    /// result always includes `video` in its own season's place; throws when the first search fails or the work is
+    /// cancelled.
+    public static func discover(for video: Video,
+                                search: @escaping @Sendable (String) async throws -> [Video]) async throws -> [Found] {
+        let own = parse(video.name)
+        var results = try await search(own.core)
+        try Task.checkCancellation()
+        var seasons = SeasonTitles.seasons(of: video, among: results)
+        let next = (own.season ?? 1) + 1
+        if !seasons.contains(where: { $0.season == next }),
+           let query = own.season == nil ? own.core + "第二季" : renamed(video.name, season: next),
+           let more = try? await search(query) {
+            results += more
+            seasons = SeasonTitles.seasons(of: video, among: results)
+        }
+        // A source answering with only its first few seasons skips those between them and this one (#1627):
+        // each missing season is looked up by its own name, three at a time.
+        let queries = gaps(in: seasons).compactMap { renamed(video.name, season: $0) }
+        if !queries.isEmpty, !Task.isCancelled {
+            results += await withTaskGroup(of: [Video].self) { group in
+                var pending = queries.makeIterator()
+                var found: [Video] = []
+                for _ in 0..<3 {
+                    if let query = pending.next() { group.addTask { (try? await search(query)) ?? [] } }
+                }
+                while let videos = await group.next() {
+                    found += videos
+                    if let query = pending.next() { group.addTask { (try? await search(query)) ?? [] } }
+                }
+                return found
+            }
+            seasons = SeasonTitles.seasons(of: video, among: results)
+        }
+        try Task.checkCancellation()
+        return seasons
     }
 
     /// The seasons below the highest one found that the answers left out (#1627): a source answering the title's

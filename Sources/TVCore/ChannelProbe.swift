@@ -20,16 +20,61 @@ public actor ChannelProbe {
 
     public static let shared = ChannelProbe()
 
-    private let lifetime: TimeInterval
+    /// The answers kept, one per address, readable without waiting a turn on the actor: the player chooses a live line
+    /// to start on before playback (`LiveLineRanking`) and must not block the main thread for it (#8326). The one
+    /// store for both the actor and that reading, so no second copy is kept. An answer counts while it is younger than
+    /// `lifetime`, as before; periodic sweeps drop the ones that are older, so addresses asked once and never
+    /// again (a playlist scrolled past, a renewed URL) don't stay for the life of the app.
+    final class Answers: @unchecked Sendable {
+        private let lock = NSLock()
+        private let lifetime: TimeInterval
+        private var nextSweep = Date.distantPast
+        private var values: [String: (result: Result, at: Date)] = [:]
+        init(lifetime: TimeInterval) { self.lifetime = lifetime }
+
+        func result(for url: URL, now: Date) -> Result? {
+            lock.withLock {
+                guard let kept = values[url.absoluteString], now.timeIntervalSince(kept.at) < lifetime else { return nil }
+                return kept.result
+            }
+        }
+
+        func store(_ result: Result, for url: URL, at date: Date) {
+            lock.withLock {
+                if date >= nextSweep {
+                    values = values.filter { date.timeIntervalSince($0.value.at) < lifetime }
+                    nextSweep = date.addingTimeInterval(min(60, lifetime))
+                }
+                values[url.absoluteString] = (result, date)
+            }
+        }
+
+        /// How many addresses are kept, fresh or not yet dropped: for the tests.
+        var count: Int { lock.withLock { values.count } }
+    }
+
     private let limit: Int
-    private let now: @Sendable () -> Date
+    private nonisolated let now: @Sendable () -> Date
     private let fetch: Fetch
-    private var results: [String: (result: Result, at: Date)] = [:]
+    nonisolated let answers: Answers
     private var active = 0
 
     public init(lifetime: TimeInterval = 300, limit: Int = 3, now: @escaping @Sendable () -> Date = Date.init,
                 fetch: @escaping Fetch = ChannelProbe.answerStatus) {
-        self.lifetime = lifetime; self.limit = max(1, limit); self.now = now; self.fetch = fetch
+        self.limit = max(1, limit); self.now = now; self.fetch = fetch
+        answers = Answers(lifetime: lifetime)
+    }
+
+    /// The speed last measured for `url` while it is fresh, without awaiting the actor (`LiveLineRanking`).
+    public nonisolated func cachedSpeed(_ url: URL) -> Speed? {
+        answers.result(for: url, now: now()).map(Self.speed)
+    }
+
+    /// The response time last measured for `url` while it is fresh, for a line's label (#9629); nil when it
+    /// was never measured or last failed. Reads the kept answers only — showing a menu asks nothing new.
+    public nonisolated func cachedMilliseconds(_ url: URL) -> Int? {
+        guard case .answered(let milliseconds)? = answers.result(for: url, now: now()) else { return nil }
+        return milliseconds
     }
 
     /// Only web addresses: a plugin's, RTMP's or RTSP's would need the player's own reader.
@@ -44,8 +89,7 @@ public actor ChannelProbe {
 
     /// The answer kept for `url`, while it is fresh.
     public func cached(_ url: URL) -> Result? {
-        guard let kept = results[url.absoluteString], now().timeIntervalSince(kept.at) < lifetime else { return nil }
-        return kept.result
+        answers.result(for: url, now: now())
     }
 
     /// The address's response time, kept or measured; nil for an address it doesn't ask, or when the caller went away
@@ -76,9 +120,12 @@ public actor ChannelProbe {
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { return nil }
             result = .failed
         }
-        results[url.absoluteString] = (result, now())
+        answers.store(result, for: url, at: now())
         return result
     }
+
+    /// The answer last kept for `url` while it is fresh, without awaiting the actor (`LiveLineRanking.sortedIndices`).
+    public nonisolated func cachedResult(_ url: URL) -> Result? { answers.result(for: url, now: now()) }
 
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -91,8 +138,21 @@ public actor ChannelProbe {
 
     /// The status of a GET, cancelled once its headers arrive: a live stream's body never ends.
     @Sendable public static func answerStatus(_ request: URLRequest) async throws -> Int {
-        let (bytes, response) = try await session.bytes(for: request)
+        let (bytes, response) = try await session.httpBytes(for: request)
         bytes.task.cancel()
         return (response as? HTTPURLResponse)?.statusCode ?? 200
+    }
+}
+
+/// A live line's label in the player's line list (#7618, #9629): which line, the picture and the playlist its name gives,
+/// and how quickly it last answered when that is already known. A line with neither shows its host, so lines can be told
+/// apart: the host only, never the whole address, which can carry a token in its path or query.
+public enum LiveLineLabel {
+    public static func text(index: Int, quality: String? = nil, playlist: String? = nil, url: URL, milliseconds: Int?) -> String {
+        var parts = [L10n.text("Line %@", "\(index + 1)")]
+        let named = [quality, playlist].compactMap { $0 }.filter { !$0.isEmpty }
+        parts += named.isEmpty ? [url.host() ?? ""].filter { !$0.isEmpty } : named
+        if let milliseconds { parts.append("\(milliseconds) ms") }
+        return parts.joined(separator: " · ")
     }
 }

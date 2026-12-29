@@ -1,6 +1,21 @@
 import SwiftUI
 import TVCore
 
+#if !os(tvOS)
+/// One tap from Watch Now to the existing followed-series calendar (#7166). The classic and cover-led pages share it,
+/// so changing an iPad's window width or loading the first subscription never hides the shortcut.
+struct WatchNowFollowingLink: View {
+    var body: some View {
+        RouteLink { DiscoverFollowingView() } label: {
+            MenuIcon.toolbarImage("calendar").foregroundStyle(.primary)
+        }
+        .help(L10n.text("Following Calendar"))
+        .accessibilityLabel(L10n.text("Following Calendar"))
+        .accessibilityIdentifier("home.followingCalendar")
+    }
+}
+#endif
+
 struct HomeView: View {
     @Environment(Store.self) private var store
     private var openSection = SectionOpener()
@@ -22,7 +37,7 @@ struct HomeView: View {
                 .historyDetailsDestination()
                 // The tab sidebar already names this page; a second heading just repeats it.
                 .toolbar(.hidden, for: .navigationBar)
-                .overlay { if shownSections.isEmpty && store.watchNowLayout.sourceRows.isEmpty { allHidden } }
+                .overlay { if shownSections.isEmpty && noAddedRows { allHidden } }
         } else {
             classic
         }
@@ -31,7 +46,7 @@ struct HomeView: View {
         if let config = store.subscription, settled, sizeClass == .compact {
             WatchNowPhonePage(config: config, sections: shownSections)
                 .historyDetailsDestination()
-                .overlay { if shownSections.isEmpty && store.watchNowLayout.sourceRows.isEmpty { allHidden } }
+                .overlay { if shownSections.isEmpty && noAddedRows { allHidden } }
                 // A liked song in Favorites plays from here (#1596): before iOS 26.1 there is no tab bar accessory, so
                 // without the strip the tap showed nothing at all, not even a song that failed. Empty from 26.1.
                 .musicPlayerInset()
@@ -42,7 +57,7 @@ struct HomeView: View {
         if let config = store.subscription, settled {
             WatchNowPhonePage(config: config, sections: shownSections)
                 .historyDetailsDestination()
-                .overlay { if shownSections.isEmpty && store.watchNowLayout.sourceRows.isEmpty { allHidden } }
+                .overlay { if shownSections.isEmpty && noAddedRows { allHidden } }
         } else {
             classic
         }
@@ -52,12 +67,22 @@ struct HomeView: View {
     /// The sections the profile has switched on (#3904 follow-up: each profile's own, like the order).
     private var shownSections: Set<HomeSection> {
         let layout = store.watchNowLayout
-        return Set(HomeSection.allCases.filter { layout.shows($0.rawValue) })
+        // The comics and novels rows go with their own sections, which are away while nothing is subscribed there.
+        let away = Set(store.hiddenSections)
+        return Set(HomeSection.allCases.filter {
+            layout.shows($0.rawValue) && !($0 == .mangaFavorites && away.contains(.manga)) && !($0 == .novelFavorites && away.contains(.novels))
+        })
+    }
+    private var noAddedRows: Bool {
+        guard let config = store.subscription else { return true }
+        return store.watchNowRows(config, shown: []).isEmpty
     }
     private var showsContinueWatching: Bool { store.watchNowLayout.shows(HomeSection.continueWatching.rawValue) }
     private var showsPinnedSources: Bool { store.watchNowLayout.shows(HomeSection.pinnedSources.rawValue) }
     private var showsRecommendations: Bool { store.watchNowLayout.shows(HomeSection.recommendations.rawValue) }
     private var showsFavorites: Bool { store.watchNowLayout.shows(HomeSection.favorites.rawValue) }
+    private var showsMangaFavorites: Bool { shownSections.contains(.mangaFavorites) }
+    private var showsNovelFavorites: Bool { shownSections.contains(.novelFavorites) }
     private var showsLiveTV: Bool { store.watchNowLayout.shows(HomeSection.liveTV.rawValue) }
 
     private var classic: some View {
@@ -82,6 +107,7 @@ struct HomeView: View {
             }
         }
         .screenBackdrop()
+        .festivalCelebration()
         .historyDetailsDestination()
         .task {
             // Yield so this navigation paints the placeholders before the source row and posters are laid out.
@@ -102,6 +128,28 @@ struct HomeView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        #if !os(tvOS)
+        // The classic page's Edit Watch Now sits at its foot too; the same top-right entry as the phone page
+        // and Discover, so hiding sections never strands the way back (#7378, #7877).
+        .toolbar {
+            // Quick search from Watch Now (#2830), as on the phone page: Global Search streams results
+            // in source by source with progress while the rest keep searching.
+            ToolbarItem(placement: .primaryAction) {
+                Button { store.openSearch(from: .home) } label: { MenuIcon.toolbarImage("magnifyingglass").foregroundStyle(.primary) }
+                    .help(L10n.text("Search"))
+                    .accessibilityLabel(L10n.text("Search"))
+                    .accessibilityIdentifier("home.search")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                WatchNowFollowingLink()
+            }
+            ToolbarItem(placement: .primaryAction) {
+                RouteLink { WatchNowEditor() } label: { MenuIcon.editWatchNow.foregroundStyle(.primary) }
+                    .accessibilityLabel(L10n.text("Edit Watch Now"))
+                    .accessibilityIdentifier("home.editToolbar")
+            }
+        }
+        #endif
     }
 
     /// A section that will be on the page once it is built. Empty data is skipped so a placeholder does not appear and then vanish.
@@ -110,21 +158,29 @@ struct HomeView: View {
             || (showsPinnedSources && !store.pinnedSources.isEmpty)
             || showsRecommendations
             || (showsFavorites && !store.homeFavorites.isEmpty)
+            || (showsMangaFavorites && !MangaStore.shared.favorites.isEmpty)
+            || (showsNovelFavorites && !NovelLibrary.shown(NovelStore.shared.shelf).isEmpty)
             || (showsLiveTV && !store.liveSources.isEmpty)
     }
 
     @ViewBuilder private var sections: some View {
         VStack(alignment: .leading, spacing: Layout.sectionSpacing) {
             if let config = store.subscription {
+                #if !os(tvOS)
+                // A holiday's greeting and picks lead the rows while it lasts (inside this page's own margins).
+                FestivalShelf(gutter: 0)
+                #endif
                 // In the viewer's order, with the sources they added (#3808).
                 ForEach(store.watchNowRows(config, shown: shownSections)) { row in
                     switch row {
                     case .section(let section): classicSection(section, config)
                     case .source(let site): WatchNowClassicSourceRow(site: site, config: config)
+                    case .custom(let site, let custom): WatchNowCustomRow(site: site, custom: custom, config: config, classic: true)
                     }
                 }
-                if !(showsContinueWatching || showsPinnedSources || showsRecommendations || showsFavorites || showsLiveTV),
-                   store.watchNowLayout.sourceRows.isEmpty { allHidden }
+                if !(showsContinueWatching || showsPinnedSources || showsRecommendations || showsFavorites
+                     || showsMangaFavorites || showsNovelFavorites || showsLiveTV),
+                   noAddedRows { allHidden }
                 WatchNowEditButton()
             } else {
                 if showsContinueWatching, !store.continueWatching.isEmpty { continueWatching(store.continueWatching) }
@@ -143,9 +199,22 @@ struct HomeView: View {
         case .recommendations: RecommendationsView(config: config)
         case .favorites:
             if !store.homeFavorites.isEmpty { favorites }
+        case .mangaFavorites:
+            if !MangaStore.shared.favorites.isEmpty { mangaFavorites }
+        case .novelFavorites:
+            if !NovelLibrary.shown(NovelStore.shared.shelf).isEmpty { novelFavorites }
         case .liveTV:
             if !store.liveSources.isEmpty { playlists(config).id("live") }
         }
+    }
+
+    /// The iPad's grid shows Bilibili's videos as 16:9 tiles. Only the viewer's saved pick is read: this is the first frame.
+    private var expectsVideoTiles: Bool {
+        #if os(iOS)
+        sizeClass != .compact && Profiles.shared.currentDefaults.string(forKey: RecommendationSource.key) == Bilibili.siteKey
+        #else
+        false
+        #endif
     }
 
     private func placeholders(_ config: Subscription) -> some View {
@@ -159,13 +228,19 @@ struct HomeView: View {
             if showsRecommendations {
                 VStack(alignment: .leading, spacing: 16) {
                     ChipSkeletonRow()
-                    PosterSkeletonGrid()
+                    PosterSkeletonGrid(landscape: expectsVideoTiles)
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(L10n.text("Loading…"))
             }
             if showsFavorites, !store.homeFavorites.isEmpty {
                 loadingSection(HomeSection.favorites.title, action: { openSection(.favorites) }) { cardRow }
+            }
+            if showsMangaFavorites, !MangaStore.shared.favorites.isEmpty {
+                loadingSection(HomeSection.mangaFavorites.title, action: { openSection(.manga) }) { cardRow }
+            }
+            if showsNovelFavorites, !NovelLibrary.shown(NovelStore.shared.shelf).isEmpty {
+                loadingSection(HomeSection.novelFavorites.title, action: { openSection(.novels) }) { cardRow }
             }
             if showsLiveTV, !store.liveSources.isEmpty {
                 loadingSection(HomeSection.liveTV.title, action: { openSection(.live) }) { ChannelSkeletonGrid(count: 3) }
@@ -299,16 +374,10 @@ struct HomeView: View {
     }
 
     private func pinnedSources(_ config: Subscription) -> some View {
-        VStack(alignment: .leading, spacing: Layout.headerSpacing) {
+        PinnedSourcesCards(pinned: store.orderedSites(config).filter { store.pinnedSources.contains($0, origin: config.origin) },
+                           config: config, gutter: 0, spacing: Layout.headerSpacing) {
             SectionHeader(title: L10n.text("Pinned Sources")) { openSection(.sites) }
-            LazyVGrid(columns: Layout.cardColumns, spacing: Layout.cardSpacing) {
-                ForEach(store.orderedSites(config).filter { store.pinnedSources.contains($0, origin: config.origin) }) { site in
-                    RouteLink { SiteView(site: site, origin: config.origin, jarURL: config.spiderURL) } label: { SiteCard(site: site, marksPinned: false) }
-                        .tileButton().contextMenu { PinSourceButton(site: site, origin: config.origin) }
-                        .accessibilityIdentifier("home.pinned." + site.key)
-                }
-            }
-        }.accessibilityIdentifier("home.pinnedSources")
+        }
     }
 
     private func continueWatching(_ entries: [PlaybackHistoryEntry]) -> some View {
@@ -324,7 +393,7 @@ struct HomeView: View {
                 .buttonStyle(.plain).frame(width: 44, height: 44)
                 .accessibilityIdentifier("home.continueWatching.clearHistory")
                 .historyDeleteConfirmation(isPresented: $confirmsClearHistory) {
-                    store.playbackHistory.remove(Set(store.visibleHistory.map(\.id)))
+                    store.removeHistory(Set(store.visibleHistory.map(\.id)))
                 }
             }
             ChipRow {
@@ -339,7 +408,7 @@ struct HomeView: View {
 
     private var favorites: some View {
         VStack(alignment: .leading, spacing: Layout.headerSpacing) {
-            SectionHeader(title: L10n.text("Favorites")) { openSection(.favorites) }
+            SectionHeader(title: store.homeFavoritesTitle) { openSection(.favorites) }
             ChipRow {
                 HStack(spacing: Layout.cardSpacing) {
                     ForEach(Array(store.homeFavorites.prefix(12))) { item in
@@ -348,6 +417,36 @@ struct HomeView: View {
                 }.padding(.vertical, 6)
             }
         }
+    }
+
+    private var mangaFavorites: some View {
+        let items = MangaStore.shared.favorites
+        return VStack(alignment: .leading, spacing: Layout.headerSpacing) {
+            SectionHeader(title: HomeSection.mangaFavorites.title) { openSection(.manga) }
+            ChipRow {
+                HStack(spacing: Layout.cardSpacing) {
+                    ForEach(Array(items.prefix(12))) { favorite in
+                        MangaComicLink(comic: favorite.comic).frame(width: Layout.cardMin)
+                    }
+                }.padding(.vertical, 6)
+            }
+        }
+        .accessibilityIdentifier("home.mangaFavorites")
+    }
+
+    private var novelFavorites: some View {
+        let items = NovelLibrary.shown(NovelStore.shared.shelf)
+        return VStack(alignment: .leading, spacing: Layout.headerSpacing) {
+            SectionHeader(title: HomeSection.novelFavorites.title) { openSection(.novels) }
+            ChipRow {
+                HStack(spacing: Layout.cardSpacing) {
+                    ForEach(Array(items.prefix(12))) { entry in
+                        NovelBookLink(book: entry.book).frame(width: Layout.cardMin)
+                    }
+                }.padding(.vertical, 6)
+            }
+        }
+        .accessibilityIdentifier("home.novelFavorites")
     }
 
     private func playlists(_ config: Subscription) -> some View {
@@ -414,7 +513,7 @@ private struct HomeFavoriteCard: View {
                     .tileButton()
                     .contextMenu { FavoriteMenuButton(item: item, name: video.videoName) }
             } else {
-                tvButton(name: video.videoName) { store.reportMissingFavoriteSource() } label: { label }
+                tvButton(name: video.videoName) { store.searchMissingFavoriteSource(video.videoName) } label: { label }
             }
         case .episode(let episode):
             tvButton(name: episode.video.videoName) { store.play(episode) } label: {
@@ -426,11 +525,15 @@ private struct HomeFavoriteCard: View {
                 media(MusicArtwork(url: track.artwork, size: Self.thumb), title: track.title, subtitle: track.artistLine)
             }
         case .cloud(let file):
-            let cloud = CloudFile(id: file.fileID, name: file.fileName, isFolder: false, size: file.size)
-            tvButton(name: file.fileName) { store.play(file) } label: {
-                FileRowLabel(symbol: cloud.symbol, tint: cloud.tint, title: file.fileName,
-                             subtitle: CloudFiles.drive(key: file.driveKey)?.name ?? file.driveKey)
+            let cloud = file.cloudFile
+            FavoriteCloudOpener(file: file) {
+                FavoriteTile {
+                    FileRowLabel(symbol: cloud.symbol, tint: cloud.tint, title: file.fileName,
+                                 subtitle: CloudFiles.drive(key: file.driveKey)?.name ?? file.driveKey, chevron: cloud.isFolder)
+                }
             }
+            .tileButton()
+            .contextMenu { FavoriteMenuButton(item: item, name: file.fileName) }
         }
     }
 
@@ -504,13 +607,11 @@ private struct HomeFavoriteCard: View {
     }
 
     private func cloudCard(_ file: FavoriteCloudFile) -> some View {
-        let cloud = CloudFile(id: file.fileID, name: file.fileName, isFolder: false, size: file.size)
+        let cloud = file.cloudFile
         let driveName = CloudFiles.drive(key: file.driveKey)?.name ?? file.driveKey
         return HStack(spacing: 10) {
-            Button {
-                if drag?.active != true { store.play(file) }
-            } label: {
-                FileRowLabel(symbol: cloud.symbol, tint: cloud.tint, title: file.fileName, subtitle: driveName)
+            FavoriteCloudOpener(file: file) {
+                FileRowLabel(symbol: cloud.symbol, tint: cloud.tint, title: file.fileName, subtitle: driveName, chevron: cloud.isFolder)
             }
             .rowCardButton()
             FavoriteHeartButton(item: .cloud(file), name: file.fileName)
@@ -645,10 +746,11 @@ private enum PosterSurface {
     static let raised = Color(light: Color(red: 0.83, green: 0.86, blue: 0.91), dark: Color(red: 0.11, green: 0.15, blue: 0.25))
 }
 
-/// A section of Watch Now that Settings can hide. Each one shows until it is switched off, in each profile on its own
+/// A section of Watch Now that Settings can hide. Each one shows until it is switched off, except the comics and novels
+/// rows, which are off until switched on (`WatchNowLayout.offAtFirst`), in each profile on its own
 /// (`WatchNowLayout.shows`).
 enum HomeSection: String, CaseIterable, Identifiable {
-    case upNext, continueWatching, pinnedSources, recommendations, favorites, liveTV
+    case upNext, continueWatching, pinnedSources, recommendations, favorites, mangaFavorites, novelFavorites, liveTV
     var id: String { rawValue }
     /// The sections Watch Now has.
     static var available: [HomeSection] { allCases }
@@ -661,6 +763,8 @@ enum HomeSection: String, CaseIterable, Identifiable {
         case .pinnedSources: L10n.text("Pinned Sources")
         case .recommendations: L10n.text("Recommendations")
         case .favorites: L10n.text("Favorites")
+        case .mangaFavorites: L10n.text("Favorite Comics")
+        case .novelFavorites: L10n.text("Favorite Novels")
         case .liveTV: L10n.text("Live TV")
         }
     }
@@ -671,6 +775,8 @@ enum HomeSection: String, CaseIterable, Identifiable {
         case .pinnedSources: "pin.fill"
         case .recommendations: "sparkles"
         case .favorites: AppSection.favorites.icon
+        case .mangaFavorites: AppSection.manga.icon
+        case .novelFavorites: AppSection.novels.icon
         case .liveTV: AppSection.live.icon
         }
     }
@@ -681,6 +787,8 @@ enum HomeSection: String, CaseIterable, Identifiable {
         case .pinnedSources: .purple
         case .recommendations: .orange
         case .favorites: Brand.rose
+        case .mangaFavorites: .teal
+        case .novelFavorites: .indigo
         case .liveTV: .red
         }
     }

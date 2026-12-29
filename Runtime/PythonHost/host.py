@@ -9,6 +9,7 @@ Spider `localProxy` (or FongMi's newer `proxy`) responses are served from a loop
 import base64
 import contextlib
 import datetime
+import gc
 import http.client
 import inspect
 import io
@@ -19,6 +20,9 @@ import os
 import re
 import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 import traceback
 import weakref
 import builtins
@@ -154,7 +158,12 @@ def with_system_proxy(url, proxies):
 # (Sources/TVCore/CloudflareRelay.swift), and the spider gets the page as if requests had fetched it. Apple TV has no
 # web view: there the check page reaches the spider as before.
 clearance_relay = None
-_relayed_hosts = set()
+# Hosts fetched through the app, and when each stops being relayed without being asked again: a site can
+# drop its check (or the network change under it), and relaying for good would keep every later request on
+# the slower app path — and, once the relay itself answers with the check, return that page without ever
+# trying direct again. Half an hour on, the next request tries direct first and re-enters only on a check.
+_relayed_hosts = {}
+_RELAYED_FOR = 1800
 _relay_client = requests.Session()
 _relay_client.trust_env = False  # loopback: never through a proxy
 
@@ -265,12 +274,16 @@ def with_site_cookies(prepared):
     prepared.headers['Cookie'] = '; '.join(own + [f'{name}={value}' for name, value in mine.items()])
 
 
+def comic_home():
+    return getattr(getattr(_owner, 'session', None), 'comic_home', False)
+
+
 def send(session, prepared, **options):
     """Record the last upstream failure, bound waits, use the system proxy, add the viewer's cookies, and get past
     Cloudflare's check."""
     with_site_cookies(prepared)
     parts = urlsplit(prepared.url)
-    host = parts.netloc
+    host = (parts.hostname or '') if comic_home() else parts.netloc
     if system_proxy:
         options['proxies'] = with_system_proxy(prepared.url, options.get('proxies'))
     # In an embedded request, the call also ends when the app gives up on the request (cancellation.py).
@@ -280,20 +293,29 @@ def send(session, prepared, **options):
     elif options.get('timeout') is None:
         options['timeout'] = 20
     hostname = (parts.hostname or '').lower()
-    if clearance_relay and hostname in _relayed_hosts:
+    relay_tried = False
+    if clearance_relay and _relayed_hosts.get(hostname, 0) > time.monotonic():
+        relay_tried = True
         response = relayed(session, prepared, options, scope)
-        if response is not None:
+        if response is not None and not is_challenge(response):
             return checked(host, parts.path, response, 'PY_HTTP_RELAY')
+        # The app couldn't fetch it, or answered with the check itself: forget the host and try direct
+        # below, rather than relaying (and failing) on every later request for the process's life.
+        _relayed_hosts.pop(hostname, None)
     try:
         response = scope.run(_send, session, prepared, **options) if scope else _send(session, prepared, **options)
     except requests.RequestException as error:
-        record_failure(RemoteFailure(host, 0, f'Network request failed: {error}'))
-        log('PY_HTTP_FAILED', host, error)
+        detail = host if comic_home() else str(error)
+        record_failure(RemoteFailure(host, 0, f'Network request failed: {detail}'))
+        log('PY_HTTP_FAILED', host, type(error).__name__ if comic_home() else error)
         raise
-    if clearance_relay and is_challenge(response):
+    if clearance_relay and not relay_tried and is_challenge(response):
         answer = relayed(session, prepared, options, scope)
         if answer is not None and not is_challenge(answer):
-            _relayed_hosts.add(hostname)
+            now = time.monotonic()
+            for stale in [name for name, until in _relayed_hosts.items() if until <= now]:
+                del _relayed_hosts[stale]
+            _relayed_hosts[hostname] = now + _RELAYED_FOR
             return checked(host, parts.path, answer, 'PY_HTTP_RELAY')
     return checked(host, parts.path, response, 'PY_HTTP')
 
@@ -308,6 +330,36 @@ def checked(host, path, response, label):
 
 
 requests.Session.send = send
+
+_urlopen = urllib.request.urlopen
+
+
+def urlopen(url, *args, **kwargs):
+    """Only a comic home needs to explain a swallowed urllib failure."""
+    if not comic_home():
+        return _urlopen(url, *args, **kwargs)
+    address = url.full_url if isinstance(url, urllib.request.Request) else str(url)
+    host = urlsplit(address).hostname or ''
+    scope = cancellation.current()
+    if scope:
+        if len(args) >= 2:
+            args = (args[0], scope.timeout(args[1]), *args[2:])
+        else:
+            kwargs['timeout'] = scope.timeout(kwargs.get('timeout'))
+    try:
+        response = scope.run(_urlopen, url, *args, **kwargs) if scope else _urlopen(url, *args, **kwargs)
+    except urllib.error.HTTPError as error:
+        record_failure(RemoteFailure(host, error.code, f'The source {host} returned HTTP {error.code}'))
+        raise
+    except OSError:
+        record_failure(RemoteFailure(host, 0, f'Network request failed: {host}'))
+        raise
+    if (failure := recorded_failure()) and failure.host == host:
+        record_failure(None)
+    return response
+
+
+urllib.request.urlopen = urlopen
 
 
 def envelope(error):
@@ -536,10 +588,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
     session = None  # set on each source's subclass
 
     def do_GET(self):
-        self.answer(True)
+        with self.session.proxying():
+            self.answer(True)
 
     def do_HEAD(self):
-        self.answer(False)
+        with self.session.proxying():
+            self.answer(False)
 
     def answer(self, include_body):
         session = self.session
@@ -771,6 +825,8 @@ def parsed(value):
 class Session:
     """One source's spider, its profile and its loopback media proxy."""
 
+    serving = 0  # requests to the proxy under way (`proxying`)
+
     def __init__(self, request, process_wide=False):
         self.request = request
         self.cache = request['cache']
@@ -807,11 +863,18 @@ class Session:
             base._runtime = self.runtime  # also for spiders the host never sees created
         self.server = None
         self.music = request.get('kind') == 'musicdl'
+        # A comic source is a TVBox spider read as comics (ComicPythonSource): it keeps its
+        # loopback proxy, which serves its cover and page images, and answers the same
+        # home/category/search/detail/play params as a video spider.
+        self.comic = request.get('kind') == 'comic'
+        self.comic_home = self.comic and request.get('home', not request.get('params'))
+        record_failure(None)
         if not self.music:
             self.runtime.proxy_url = self.start_proxy()
         try:
             with self.owning():
                 self.spider = self.initialize()
+                self.init_failure = recorded_failure() if self.comic_home else None
         except BaseException:
             try:
                 if self.server:
@@ -829,6 +892,10 @@ class Session:
         _owner.session = self
         try:
             yield
+        except OSError:
+            if self.comic_home and recorded_failure():
+                raise recorded_failure() from None
+            raise
         finally:
             _owner.session = previous
 
@@ -904,7 +971,48 @@ class Session:
                 pending.set()
             self.pending_modules.clear()
 
+    @contextlib.contextmanager
+    def proxying(self):
+        """A request to the source's proxy under way: the source isn't idle (`trim`), and `_retire` must not
+        close it mid-answer. `proxy-serving` in the cache folder says so outside this process too: on the Mac
+        each source is its own process and the app's pool reads the marker before retiring one."""
+        with self.cache_lock:
+            self.serving += 1
+            if self.serving == 1:
+                with contextlib.suppress(OSError), open(os.path.join(self.cache, 'proxy-serving'), 'w'):
+                    pass
+        try:
+            yield
+        finally:
+            with self.cache_lock:
+                self.serving -= 1
+                idle = not self.serving
+                if idle:
+                    with contextlib.suppress(OSError):
+                        os.remove(os.path.join(self.cache, 'proxy-serving'))
+            if idle:
+                # The cap may have been left exceeded while this proxy was serving; now that it
+                # has stopped, another source may have become retirable (`_retire`).
+                _recheck_cap(keep_session=self)
+
+    def proxy_busy(self):
+        """Whether the source's proxy is answering a request right now."""
+        with self.cache_lock:
+            return bool(self.serving)
+
+    def streaming(self):
+        """Whether the source's proxy answers a request now or answered one in the last five minutes, as a player
+        reading a file range by range does (the JVM's rule for its plugins, SharedPluginRuntime.streaming)."""
+        if self.proxy_busy():
+            return True
+        try:
+            return time.time() - os.path.getmtime(os.path.join(self.cache, 'proxy-active')) < 300
+        except OSError:
+            return False
+
     def start_proxy(self):
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(self.cache, 'proxy-serving'))  # a marker a killed process left behind
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), type('SourceProxyHandler', (ProxyHandler,), {'session': self}))
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -1036,7 +1144,10 @@ class Session:
 
     def respond(self, params):
         spider = self.spider
-        record_failure(None)
+        self.comic_home = self.comic and not params
+        response = {}
+        record_failure(self.init_failure if self.comic_home else None)
+        self.init_failure = None
         if self.music:
             from base.music_client import SearchFailure
             try:
@@ -1060,22 +1171,37 @@ class Session:
             result = spider.categoryContent(params['t'], params.get('pg') or '1', True, json.loads(params.get('filters') or '{}'))
         else:
             result = parsed(spider.homeContent(True))
-            if not result.get('list'):
+            # Clean empty lists may have recommendations. Don't repeat a failed comic fetch.
+            failed = self.comic_home and (recorded_failure() or result.get('error') or result.get('errorCode')
+                                          or result.get('success') is False or str(result.get('code', 1)) not in ('1', '200', '0'))
+            if not result.get('list') and not failed:
                 # Recommendations are optional: when only they fail, the home page keeps its categories.
                 try:
                     videos = parsed(spider.homeVideoContent())
                     if videos.get('list'):
                         result['list'] = videos['list']
+                        if self.comic_home:
+                            result.pop('msg', None)
+                    elif self.comic_home and videos.get('msg'):
+                        result['msg'] = videos['msg']
                 except (Exception, SystemExit) as error:
                     if not result.get('class'):
                         raise
                     log('PY_HOME_VIDEO_FAILED', error)
+                    if self.comic_home:
+                        response['comicFailure'] = _failure(recorded_failure() or error)
         if result is None or result == '' or result == {}:
             if recorded_failure():
                 raise recorded_failure()
             result = {}
+        elif self.comic_home and isinstance(result, dict) and not result.get('list') and not result.get('url') \
+                and not result.get('pics') and recorded_failure() and not response:
+            # An empty answer beside its categories: say why it is empty, so the reader shows
+            # the site's failure instead of an unexplained empty page.
+            response['comicFailure'] = _failure(recorded_failure())
         result = bind_values(result, self.runtime.proxy_url)
-        return {'result': json_safe(result) if isinstance(result, str) else json.dumps(json_safe(result), ensure_ascii=False, allow_nan=False)}
+        response['result'] = json_safe(result) if isinstance(result, str) else json.dumps(json_safe(result), ensure_ascii=False, allow_nan=False)
+        return response
 
     def close(self):
         if self.modules_closed:
@@ -1096,6 +1222,8 @@ class Session:
             finally:
                 self.close_executors()
                 self.close_modules()
+                with self.cache_lock:
+                    self.cached_response = (None, None)
 
 
 class _Slot:
@@ -1125,6 +1253,8 @@ def handle(text):
             return '{}'
         if request.get('command') == 'restart':
             return json.dumps({'result': restart(str(request.get('profile') or ''))})
+        if request.get('command') == 'trim':
+            return json.dumps({'result': trim()})
         if request.get('command'):
             return '{}'
         use_system_proxy(request.get('proxy'))
@@ -1161,6 +1291,9 @@ def handle(text):
                 scope.drain(stopping=sys.exc_info()[0] is not None)
                 with _slots_lock:
                     slot.users -= 1
+                # A source a caller waited for wasn't retirable when the cap was last checked;
+                # this release may have made one so.
+                _recheck_cap(keep=slot)
     # SystemExit too: a spider's sys.exit() or exit() must not reach ApplePython.c, whose PyErr_Print
     # exits the whole app on it, with no crash report (issue #187).
     except (Exception, SystemExit, RequestStopped) as error:
@@ -1194,14 +1327,63 @@ def restart(profile):
     return bool(closing)
 
 
-def _retire(keep):
-    """Closes the least recently used idle sources past MAX_SESSIONS; one a caller waits for isn't idle. Call with
-    `_slots_lock` held."""
+def trim():
+    """Closes every source with no request under way or waiting and nothing played through its proxy in the last five
+    minutes, and collects what they held: the spider, its modules and thread pools, and the last response its proxy
+    kept (up to 512 MB). For an app that has left the screen (BackgroundMemory in the app): a suspended app hears no
+    memory warning, and the system ends the largest suspended apps first. Each source's next request opens it again;
+    its profile stays. Answers how many were closed."""
+    closing = []
+    with _slots_lock:
+        for key, slot in list(_slots.items()):
+            if slot.users or not slot.lock.acquire(blocking=False):
+                continue
+            try:
+                if slot.session is not None and slot.session.streaming():
+                    continue
+                del _slots[key]
+                if slot.session:
+                    closing.append(slot.session)
+                    slot.session = None
+            finally:
+                slot.lock.release()
+    closed = len(closing)
+    while closing:
+        session = closing.pop()
+        try:
+            session.close()
+        except Exception as error:
+            log('PY_TRIM_CLOSE_FAILED', error)
+        session = None  # collected below, with the cycles its proxy's handler class makes
+    gc.collect()
+    return closed
+
+
+def _retire(keep, keep_session=None):
+    """Closes idle sources past MAX_SESSIONS. One a caller waits for isn't idle, and neither is one whose proxy
+    is answering a request right now: closing it kills the loopback port its covers and pages were handed out
+    on, so opening a ninth source broke the first one's images in bulk. Victims are the least recently used
+    quiet sources first — proxy silent for five minutes (`streaming`, as `trim` checks) — and only under
+    pressure one that served recently; exempting every recently used source would defeat the cap. When every
+    excess source is actively serving the cap stays exceeded until a release rechecks it (`_recheck_cap`).
+    Call with `_slots_lock` held."""
+    if len(_slots) <= MAX_SESSIONS:
+        return []
+
+    def rank(item):
+        slot = item[1]
+        session = slot.session
+        released = slot is keep or (keep_session is not None and session is keep_session)
+        return (released, session is not None and session.streaming(), slot.used)
+
     retired = []
-    for key, slot in sorted(_slots.items(), key=lambda item: item[1].used):
+    for key, slot in sorted(_slots.items(), key=rank):
         if len(_slots) <= MAX_SESSIONS:
             break
-        if slot is keep or slot.users or not slot.lock.acquire(blocking=False):
+        if slot.users or not slot.lock.acquire(blocking=False):
+            continue
+        if slot.session is not None and slot.session.proxy_busy():
+            slot.lock.release()
             continue
         try:
             del _slots[key]
@@ -1211,6 +1393,20 @@ def _retire(keep):
         finally:
             slot.lock.release()
     return retired
+
+
+def _recheck_cap(keep=None, keep_session=None):
+    """`_retire` again after a release — a proxy that stopped serving, a caller that stopped waiting — for a
+    cap that was left exceeded while every excess source was protected. Use the newly released slot last."""
+    with _slots_lock:
+        if len(_slots) <= MAX_SESSIONS:
+            return
+        retired = _retire(keep, keep_session)
+    for session in retired:
+        try:
+            session.close()
+        except Exception as error:
+            log('PY_RETIRE_CLOSE_FAILED', error)
 
 
 def main(arguments):

@@ -17,7 +17,8 @@ with tempfile.TemporaryDirectory() as folder:
     source.write_text('''
 import sys
 sys.path.append('..')
-from base.spider import Spider
+from base.spider import BaseSpider, Spider
+assert BaseSpider is Spider
 from Crypto.Cipher import AES
 from pyquery import PyQuery
 from bs4 import BeautifulSoup
@@ -241,6 +242,37 @@ for name, classes in (('g', [{'type_id': '1'}]), ('h', [])):
     home = json.loads(host.handle(json.dumps(dict(session=name, script=recommends, cache=job + '/' + name, api='x', key=name, params={}))))
     if classes: assert json.loads(home['result'])['class'] == classes, home
     else: assert 'page is down' in home['error'], home
+# A comic spider whose homeContent fetched its own list and came back empty (its site could not
+# be reached, fetched with urllib and swallowed) is not asked for homeVideoContent as well, and
+# its empty answer carries the site's failure beside the categories.
+comic = job + '/comic-empty.py'
+with open(comic, 'w') as stream:
+    stream.write("""
+import urllib.request
+from base.spider import Spider
+class Spider(Spider):
+    def homeContent(self, filter):
+        try:
+            self.calls = getattr(self, 'calls', 0) + 1
+            if self.calls == 1:
+                urllib.request.urlopen('http://127.0.0.1:9/newmanga?secret=hidden', timeout=2)
+        except Exception:
+            pass
+        return {'class': [{'type_id': '1', 'type_name': 'all'}], 'list': []}
+    def homeVideoContent(self):
+        return {'list': [{'vod_id': str(self.calls)}]}
+""")
+request = dict(session='comic-empty', kind='comic', script=comic, cache=job + '/comic-empty', api='x', key='comic-empty', params={})
+def read_home(request):
+    return json.loads(json.loads(host.handle(json.dumps(request)))['result'])
+reply = json.loads(host.handle(json.dumps(request)))
+result = json.loads(reply['result'])
+assert result['class'] and not result['list'] and 'msg' not in result, result
+assert reply['comicFailure']['errorCode'] == 'source_network' and reply['comicFailure']['host'] == '127.0.0.1', reply
+assert read_home(request)['list'] == [{'vod_id': '2'}]
+video = read_home(dict(request, kind='video', session='comic-control', cache=job + '/ordinary'))
+assert video['list'] == [{'vod_id': '1'}] and 'msg' not in video, video
+assert host.restart('comic')  # Release both fixtures before the session-limit and trim checks.
 # Some scripts declare a bare `class Spider:` without the base class; the base's defaults fill the gaps.
 plain = job + '/plain.py'
 with open(plain, 'w') as stream:
@@ -286,6 +318,13 @@ assert json.loads(host.handle('{"command":"restart","profile":"own"}')) == {'res
 fresh = play('v')
 assert fresh != first and answers(fresh), (first, fresh)
 assert json.loads(host.handle('{"command":"restart"}')) == {'result': False}
+# The app has left the screen (BackgroundMemory): `trim` closes every idle source, but not one whose proxy served a
+# player in the last five minutes; each one's next request opens it again, its profile kept.
+open(job + '/b/proxy-active', 'w').close()
+assert json.loads(host.handle('{"command":"trim"}'))['result'] >= 5
+assert list(host._slots) == ['b'], list(host._slots)
+assert json.loads(ask('a', {})['result'])['class'][0]['type_id'] == '2', 'the closed spider did not open again'
+assert json.loads(host.handle('{"command":"trim"}')) == {'result': 1}
 # Behind a Settings > Wi-Fi proxy, the app passes it with each request: spiders' requests go through it, except
 # loopback, LAN, its exceptions and a spider's own proxy. A request without one goes direct again.
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -311,6 +350,37 @@ assert host.with_system_proxy('https://site.example/', {'https': 'http://own:1'}
 host.handle(json.dumps(dict(session='e', script=plain, cache=job + '/e', api='x', key='e', ext='plain', params={})))
 assert host.system_proxy is None and host.with_system_proxy('https://site.example/', None) is None
 server.shutdown()
+for name, success in (('success', True), ('failed', False)):
+    path = job + '/' + name + '.py'
+    with open(path, 'w') as stream:
+        stream.write(f"""
+from base.spider import Spider
+class Spider(Spider):
+    def homeContent(self, filter):
+        return {{'class': [{{'type_id': '1'}}], 'list': [], 'success': {success}, 'msg': '{name}'}}
+    def homeVideoContent(self):
+        return {{'list': [{{'vod_id': '1'}}]}}
+""")
+    result = read_home(dict(request, script=path, session=name, key=name, cache=job + '/' + name))
+    if success: assert result['list'] and 'msg' not in result, result
+    else: assert not result['list'] and result['msg'] == name, result
+# getCache/setCache/delCache from a spider's own thread pool: no writer's key is lost to another's.
+concurrent = job + '/concurrent.py'
+with open(concurrent, 'w') as stream:
+    stream.write("""
+from concurrent.futures import ThreadPoolExecutor
+from base.spider import Spider
+class Spider(Spider):
+    def homeContent(self, filter):
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(lambda i: self.setCache('k%d' % i, i), range(64)))
+            kept = sum(self.getCache('k%d' % i) is not None for i in range(64))
+            list(pool.map(lambda i: self.delCache('k%d' % i), range(0, 64, 2)))
+            left = sum(self.getCache('k%d' % i) is not None for i in range(64))
+        return {'class': [{'type_id': '%d/%d' % (kept, left)}], 'list': []}
+""")
+result = read_home(dict(request, script=concurrent, session='concurrent', key='concurrent', cache=job + '/concurrent'))
+assert result['class'][0]['type_id'] == '64/32', result
 print('embedded ok')
 '''
     done = subprocess.run([str(host / 'python/bin/python3'), '-I', '-B', '-c', embedded, str(host), str(job / 'embedded'), str(source)],

@@ -21,6 +21,9 @@ enum ColorTheme: String, CaseIterable, Identifiable, Sendable {
     // strip) and four colours for icons.
     case sunshineBeach = "SunshineBeach", watermelon = "Watermelon", tropical = "Tropical", sunsetSky = "SunsetSky"
     case mintLemonade = "MintLemonade", peachSoda = "PeachSoda", neonNight = "NeonNight", aurora = "Aurora"
+    // Holidays: mixed themes with decorations of their own (FestivalOrnaments). Worn by themselves while the holiday
+    // lasts (Festivals), and there to pick any time.
+    case christmas = "Christmas", newYear = "NewYear", springFestival = "SpringFestival"
     case custom = "Custom"
 
     static let standard = ColorTheme.classic
@@ -55,12 +58,33 @@ enum ColorTheme: String, CaseIterable, Identifiable, Sendable {
         case .peachSoda: L10n.text("Peach Soda")
         case .neonNight: L10n.text("Neon Night")
         case .aurora: L10n.text("Aurora")
+        case .christmas: L10n.text("Christmas")
+        case .newYear: L10n.text("New Year")
+        case .springFestival: L10n.text("Spring Festival")
         case .custom: L10n.text("Custom")
         }
     }
 
     /// The theme's colours, made once (Custom's whenever its colours change).
     var palette: ThemePalette { self == .custom ? ColorThemes.shared.customPalette : ThemePalette.all[self]! }
+
+    /// The holiday whose decorations the theme draws over page backgrounds; nil for the everyday themes.
+    var festival: FestivalFeed.Style? {
+        switch self {
+        case .christmas: .christmas
+        case .newYear: .newYear
+        case .springFestival: .springFestival
+        default: nil
+        }
+    }
+
+    init(_ festival: FestivalFeed.Style) {
+        switch festival {
+        case .christmas: self = .christmas
+        case .newYear: self = .newYear
+        case .springFestival: self = .springFestival
+        }
+    }
 }
 
 /// One theme's colours, light and dark.
@@ -217,6 +241,21 @@ struct ThemePalette: Sendable {
                        onStatus: Color(white: 0.06),
                        decor: [rgb(0.36, 0.90, 0.62), rgb(0.66, 0.52, 1.0), rgb(0.22, 0.80, 0.86), rgb(1.0, 0.52, 0.76)],
                        light: rgb(0.10, 0.55, 0.45), dark: rgb(0.45, 0.95, 0.70)),
+        // Pine and holly with gold: a green canvas warming to berry red, a red title bar, a gold strip.
+        .christmas: mixed(canvas: [152, 140, 354], sidebar: [150, 140], title: 354, status: Color(red: 0.95, green: 0.74, blue: 0.28),
+                          onStatus: Color(white: 0.06),
+                          decor: [rgb(0.94, 0.26, 0.30), rgb(0.24, 0.74, 0.46), rgb(1.0, 0.80, 0.32), rgb(0.62, 0.86, 1.0)],
+                          light: rgb(0.75, 0.12, 0.17), dark: rgb(1.0, 0.47, 0.47)),
+        // Midnight into violet, lit with champagne gold.
+        .newYear: mixed(canvas: [232, 255, 285], sidebar: [235, 250], title: 228, status: Color(red: 1.0, green: 0.80, blue: 0.36),
+                        onStatus: Color(white: 0.06),
+                        decor: [rgb(1.0, 0.80, 0.32), rgb(1.0, 0.46, 0.70), rgb(0.66, 0.54, 1.0), rgb(0.36, 0.84, 1.0)],
+                        light: rgb(0.70, 0.46, 0.0), dark: rgb(1.0, 0.82, 0.40)),
+        // Lantern red to amber, with gold.
+        .springFestival: mixed(canvas: [356, 8, 30], sidebar: [355, 5], title: 0, status: Color(red: 1.0, green: 0.78, blue: 0.26),
+                               onStatus: Color(white: 0.06),
+                               decor: [rgb(0.96, 0.24, 0.24), rgb(1.0, 0.78, 0.26), rgb(1.0, 0.52, 0.24), rgb(1.0, 0.50, 0.60)],
+                               light: rgb(0.78, 0.10, 0.12), dark: rgb(1.0, 0.78, 0.32)),
         // Neutral greys with no tint, and a near-black canvas.
         .graphite: ThemePalette(accentLight: Color(white: 0.12), accentDark: Color(white: 0.92), onAccentLight: .white, onAccentDark: Color(white: 0.06),
                                 backdropLight: Color(white: 0.965), backdropDark: Color(white: 0.02),
@@ -363,20 +402,48 @@ struct ThemeRGB: Equatable, Sendable {
     static let key = "colorTheme"
     static let customKey = "colorThemeCustom"
 
-    private(set) var current: ColorTheme
+    /// The theme in use: a holiday's while the app wears one, else the viewer's own.
+    var current: ColorTheme { holiday ?? chosen }
+    /// The theme the viewer picked (Classic until they do).
+    private(set) var chosen: ColorTheme
+    /// A holiday's theme, worn over the chosen one while the holiday lasts (`wear`).
+    private(set) var holiday: ColorTheme?
+    /// The holiday being worn, by its feed ID: picking a theme takes it off until the next holiday.
+    @ObservationIgnored private var wornFestival: String?
+    static let declinedKey = "colorTheme.declinedFestival"
     /// Custom's colours by element, as picked; the rest are Violet's.
     private(set) var custom: [CustomThemeElement: ThemeRGB]
     private(set) var customPalette: ThemePalette
 
+    /// The open profile's defaults (#1594): each profile keeps its own theme and Custom colours.
+    /// The main profile's are the standard defaults, so its saved choice reads as before.
+    /// The colours are read off the main actor too, so the profile hands its defaults over (`open`).
+    @ObservationIgnored private var defaults = UserDefaults.standard
+    @ObservationIgnored private var isMainProfile = true
+
+    /// Shows `profile`'s own theme: at launch, before the first page, and when another profile opens.
+    @MainActor func open(_ profile: Profile) {
+        defaults = Profiles.shared.defaults(for: profile)
+        isMainProfile = profile.isMain
+        reloadChoice()
+    }
+
     private init() {
-        let defaults = UserDefaults.standard
-        current = defaults.string(forKey: Self.key).flatMap(ColorTheme.init(rawValue:)) ?? .standard
-        let saved = defaults.dictionary(forKey: Self.customKey) as? [String: String] ?? [:]
-        let custom = Dictionary(uniqueKeysWithValues: saved.compactMap { key, value in
-            CustomThemeElement(rawValue: key).flatMap { element in ThemeRGB(saved: value).map { (element, $0) } }
-        })
+        let (theme, custom) = Self.saved(in: .standard)
+        chosen = theme
         self.custom = custom
         customPalette = ThemePalette.custom(custom)
+    }
+
+    /// A profile's theme and Custom colours. One that never picked its own shows the main profile's, as every profile did
+    /// while the theme was shared.
+    private static func saved(in defaults: UserDefaults) -> (ColorTheme, [CustomThemeElement: ThemeRGB]) {
+        let theme = defaults.string(forKey: key) ?? UserDefaults.standard.string(forKey: key)
+        let colors = defaults.dictionary(forKey: customKey) ?? UserDefaults.standard.dictionary(forKey: customKey)
+        return (theme.flatMap(ColorTheme.init(rawValue:)) ?? .standard,
+                Dictionary(uniqueKeysWithValues: (colors as? [String: String] ?? [:]).compactMap { key, value in
+                    CustomThemeElement(rawValue: key).flatMap { element in ThemeRGB(saved: value).map { (element, $0) } }
+                }))
     }
 
     func customColor(_ element: CustomThemeElement) -> ThemeRGB { custom[element] ?? element.fallback }
@@ -397,7 +464,7 @@ struct ThemeRGB: Equatable, Sendable {
     }
 
     private func saveCustom() {
-        UserDefaults.standard.set(Dictionary(uniqueKeysWithValues: custom.map { ($0.key.rawValue, $0.value.saved) }), forKey: Self.customKey)
+        defaults.set(Dictionary(uniqueKeysWithValues: custom.map { ($0.key.rawValue, $0.value.saved) }), forKey: Self.customKey)
         customPalette = ThemePalette.custom(custom)
         choose(.custom)
     }
@@ -409,11 +476,49 @@ struct ThemeRGB: Equatable, Sendable {
         return (customColor(.canvasTop).luminance + customColor(.canvasBottom).luminance) / 2 > 0.18 ? .light : .dark
     }
 
+    /// Wears a holiday's theme over the chosen one (`festival` names the holiday), or takes it off (nil). A holiday
+    /// whose theme the viewer took off by picking one of their own stays off.
+    func wear(_ theme: ColorTheme?, festival: String?) {
+        wornFestival = theme == nil ? nil : festival
+        let declined = festival != nil && UserDefaults.standard.string(forKey: Self.declinedKey) == festival
+        let next = declined ? nil : theme
+        if holiday != next { holiday = next }
+    }
+
+    /// Reads the saved choice again (a restored backup wrote it, or another profile opened, #1594), so it
+    /// shows at once; a holiday's theme stays on. Custom's colours come with it.
+    func reloadChoice() {
+        let (saved, next) = Self.saved(in: defaults)
+        if chosen != saved { chosen = saved }
+        if next != custom { custom = next; customPalette = ThemePalette.custom(next) }
+    }
+
+    /// Lets the holiday's theme on again after the viewer took it off (Holiday Themes switched back on).
+    func allowHoliday() { UserDefaults.standard.removeObject(forKey: Self.declinedKey) }
+
     func choose(_ theme: ColorTheme) {
-        guard theme != current else { return }
-        current = theme
-        if theme == .standard { UserDefaults.standard.removeObject(forKey: Self.key) }
-        else { UserDefaults.standard.set(theme.rawValue, forKey: Self.key) }
+        // Picking a theme while a holiday's is on means wanting that one: the holiday's comes off until the next.
+        if holiday != nil {
+            if let wornFestival { UserDefaults.standard.set(wornFestival, forKey: Self.declinedKey) }
+            holiday = nil
+        }
+        guard theme != chosen else { return }
+        chosen = theme
+        save(theme)
+    }
+
+    /// Classic is the main profile's unsaved state; another profile saves it, or it would show the main profile's theme.
+    private func save(_ theme: ColorTheme) {
+        if theme == .standard, isMainProfile { defaults.removeObject(forKey: Self.key) }
+        else { defaults.set(theme.rawValue, forKey: Self.key) }
+    }
+
+    /// Classic again for the open profile (Restore Default Settings); a holiday's theme stays on. Whether it was another.
+    func resetChoice() -> Bool {
+        guard chosen != .standard else { return false }
+        chosen = .standard
+        save(.standard)
+        return true
     }
 }
 
@@ -423,11 +528,45 @@ struct ThemeTint: ViewModifier {
     /// since its colors are only readable in it. Here, not on the app's scene, so the Mac's mini player window,
     /// which takes this modifier too, follows it as well.
     @StoredSetting("app.appearance") private var appearance = "system"
+    #if os(macOS)
+    @State private var system = SystemScheme.shared
+    #endif
+    /// What "system" asks for: nothing on iPhone, iPad and Apple TV, the Mac's own look by name (`SystemScheme`).
+    private var systemScheme: ColorScheme? {
+        #if os(macOS)
+        system.scheme
+        #else
+        nil
+        #endif
+    }
     func body(content: Content) -> some View {
         content.tint(Brand.accent)
-            .preferredColorScheme(ColorThemes.shared.customScheme ?? (appearance == "light" ? .light : appearance == "dark" ? .dark : nil))
+            .preferredColorScheme(ColorThemes.shared.customScheme ?? (appearance == "light" ? .light : appearance == "dark" ? .dark : systemScheme))
     }
 }
+
+#if os(macOS)
+/// The Mac's light or dark look, as it changes. Taking a window's preferred scheme away gives its frame the system's look
+/// but leaves its content in the last one: Dark, then System on a light Mac was a dark page under a light toolbar (#10478).
+@MainActor @Observable private final class SystemScheme {
+    static let shared = SystemScheme()
+    private(set) var scheme = SystemScheme.now
+    @ObservationIgnored private var observation: NSKeyValueObservation?
+
+    private init() {
+        observation = NSApplication.shared.observe(\.effectiveAppearance) { [weak self] _, _ in
+            Task { @MainActor in
+                guard let self, self.scheme != Self.now else { return }
+                self.scheme = Self.now
+            }
+        }
+    }
+
+    private static var now: ColorScheme {
+        NSApplication.shared.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
+    }
+}
+#endif
 
 extension ColorThemes {
     /// Whether the Mac's own chrome (sidebar, Settings pages) takes the theme; Classic keeps the system's, as before themes.
@@ -487,6 +626,7 @@ struct ColorThemeSettingsView: View {
 
     var body: some View {
         SettingsPage(title: L10n.text("Color Theme"), symbol: "swatchpalette", glassCards: true) {
+            HolidayThemesGroup()
             #if os(tvOS)
             SettingsGroup(footer: note) {
                 ForEach(ColorTheme.choices) { theme in

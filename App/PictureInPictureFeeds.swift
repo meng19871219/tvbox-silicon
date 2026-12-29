@@ -45,10 +45,15 @@ import UIKit
     var onSourceChange: (() -> Void)?
     /// The window is about to open on this feed (or the player's button is about to open it).
     func willStart() {}
+    /// The app is leaving and the window may open on its own: as `willStart`, with a picture in the layer on return.
+    /// `player` is the layer on screen.
+    func leave(showing player: AVPlayerLayer?) { willStart() }
     /// The layer has a picture the window can open on.
     var hasPicture: Bool { true }
     /// The window closed, or never opened.
     func didStop() {}
+    /// The window starts on its way back into the app.
+    func willStop() {}
     /// Reads play, pause and the length again.
     func playbackChanged() {}
 
@@ -189,7 +194,7 @@ import UIKit
 /// and the player's layer has neither in it. With such subtitles or comments on, the window's source is this layer
 /// instead: while the window is up, and only then, AVPlayer's frames are scaled down (at most 1280x720, on the GPU) and
 /// the lines and comments drawn on them, on a queue of its own. With the window down nothing runs, and the layer, over
-/// the player's picture, stays empty and clear.
+/// the player's picture, stays empty and clear; it has only had one frame, out of sight (`warm`).
 @MainActor final class OverlayPictureInPictureFeed: PictureInPictureFeed {
     private let layer: AVSampleBufferDisplayLayer
     private let painter: OverlayPainter
@@ -205,6 +210,8 @@ import UIKit
     private var output: AVPlayerItemVideoOutput?
     private var timebase: CMTimebase?
     private var danmakuLoad: String?
+    /// The layer has had a frame, or is getting its first (`warm`).
+    private var warmed = false
 
     override init(session: PlaybackSession) {
         let layer = AVSampleBufferDisplayLayer()
@@ -242,9 +249,36 @@ import UIKit
         if running { follow(item) }
     }
 
+    /// iOS opens the window on a layer that never had a frame nearly twice as late (1.65 s after the app leaves instead
+    /// of 0.87 s in the simulator), and on iPhones the first try after a video opened did nothing while the next one worked
+    /// (#8864, #9076). So the layer gets the frame on screen once, unseen, and is emptied again: nothing keeps running.
+    func warm(from screen: @escaping @MainActor () -> AVPlayerLayer?) {
+        guard !warmed else { return }
+        warmed = true
+        Task { [weak self] in
+            // A slow source's first picture can take a while.
+            for _ in 0..<120 {
+                guard let self, !running else { return }
+                if let shown = screen()?.displayedPixelBuffer(), let time = session?.player.currentTime() {
+                    setHidden(true)
+                    painter.warm(with: shown, at: time)
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !running else { return }
+            painter.stop()
+            layer.flushAndRemoveImage()
+            try? await Task.sleep(for: .milliseconds(300))
+            if !running { setHidden(false) }
+        }
+    }
+
     override func willStart() {
         guard !running, let session else { return }
         running = true
+        setHidden(false)
         let player = session.player
         // AVPlayer keeps decoding in the background only for its own layer's window; this window shows another layer.
         policy = player.audiovisualBackgroundPlaybackPolicy
@@ -263,9 +297,40 @@ import UIKit
         Diagnostics.shared.record(.info, "player", "Picture in Picture overlays on danmaku=\(showsDanmaku)")
     }
 
+    /// The window opens within a tenth of a second of the app leaving, and an output only just added to the item has no
+    /// frame by then: iOS refused the window and it took two or three tries (#8359, #8636). The frame on screen goes
+    /// first, and the video follows.
+    override func leave(showing player: AVPlayerLayer?) {
+        willStart()
+        guard running, !painter.drewFrame, let item = session?.player.currentItem else { return }
+        guard let shown = player?.displayedPixelBuffer() else {
+            Diagnostics.shared.record(.info, "player", "Picture in Picture has no frame on screen to open on")
+            return
+        }
+        painter.open(on: shown, at: item.currentTime())
+    }
+
+    /// While the window is up iOS puts a large Picture in Picture symbol in this layer, and fades it out only once the
+    /// window has landed: it flashed over the video (#8859). iOS fades what the layer showed before the window closed, so
+    /// it has to be out of sight by then. Nothing is lost, the player's own picture is under it.
+    override func willStop() { setHidden(true) }
+
+    private func setHidden(_ hidden: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = hidden ? 0 : 1
+        CATransaction.commit()
+    }
+
     override func didStop() {
         guard running else { return }
         running = false
+        // Back once the fade (0.3 s) is over: the layer is empty then, and ready for the next window.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, !running else { return }
+            setHidden(false)
+        }
         painter.stop()
         follow(nil)
         if let jumps { NotificationCenter.default.removeObserver(jumps); self.jumps = nil }
@@ -276,7 +341,7 @@ import UIKit
 
     /// Takes the frames of `item` (nil: none).
     private func follow(_ item: AVPlayerItem?) {
-        if let old = self.item, let output { old.remove(output) }
+        if let old = self.item, let output { old.keepingPlace { old.remove(output) } }
         self.item = item
         output = nil
         painter.setOutput(nil)
@@ -286,7 +351,7 @@ import UIKit
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: String](),
         ])
-        item.add(made)
+        item.keepingPlace { item.add(made) }
         output = made
         // The layer's clock is the item's: frames carry the item's time, pause and seek with it, and the window's time
         // bar reads it. One clock for the feed, pointed at each item in turn.
@@ -365,7 +430,10 @@ private final class OverlayPainter: @unchecked Sendable {
         var danmaku: DanmakuLook?
     }
 
-    let engine = DanmakuEngine()
+    /// The window is a fraction of the screen, and its picture is scaled down to it: text at the player's size, with the player's
+    /// thin edge, was hard to read there (#10415).
+    let engine = DanmakuEngine(outline: 10)
+    private static let danmakuScale = 1.25
     /// The layer's renderer, which takes frames from any thread.
     private let renderer: AVSampleBufferVideoRenderer
     private let queue = DispatchQueue(label: "com.tvbox.yingxia.pip-overlays", qos: .userInitiated)
@@ -382,6 +450,15 @@ private final class OverlayPainter: @unchecked Sendable {
     // On `queue` only.
     private var timer: DispatchSourceTimer?
     private var last: CVPixelBuffer?
+    /// `last` at the window's size, without anything drawn on it: what the comments move over between the video's frames.
+    private var clean: (source: CVPixelBuffer, picture: CVPixelBuffer)?
+    /// Comments were on the last frame drawn.
+    private var moving = false
+    /// The host time the last tick prepared, and the item time of the last frame drawn.
+    private var prepared = 0.0
+    private var drawn = CMTime.invalid
+    /// The comments' own frame rate. Drawn only on the video's frames, 24 or 25 a second, they stuttered (#10274, #10349).
+    private static let step = 1.0 / 60
     private var pool: CVPixelBufferPool?
     private var poolSize = CGSize.zero
     private var format: CMVideoFormatDescription?
@@ -418,21 +495,49 @@ private final class OverlayPainter: @unchecked Sendable {
         queue.async { [self] in
             guard timer == nil else { return }
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(5))
+            timer.schedule(deadline: .now(), repeating: Self.step, leeway: .milliseconds(2))
             timer.setEventHandler { [weak self] in self?.tick() }
             timer.resume()
             self.timer = timer
         }
     }
 
+    /// Puts a first frame in the layer before returning.
+    func open(on source: CVPixelBuffer, at time: CMTime) {
+        nonisolated(unsafe) let source = source
+        queue.sync {
+            guard !drewFrame else { return }
+            // Flushed here, or the next tick would drop this frame before it shows.
+            if lock.withLock({ defer { flushes = false }; return flushes }) { renderer.flush() }
+            draw(source, at: time, immediately: true)
+        }
+    }
+
+    /// One frame for a layer that never had one (`OverlayPictureInPictureFeed.warm`). It doesn't count as a picture to
+    /// open the window on: it is taken away again.
+    func warm(with source: CVPixelBuffer, at time: CMTime) {
+        nonisolated(unsafe) let source = source
+        queue.async { [self] in
+            guard !drewFrame, timer == nil else { return }
+            draw(source, at: time, immediately: true)
+            lock.withLock { drew = false }
+        }
+    }
+
     /// The layer has had a frame since `start`: a window can open on it.
     var drewFrame: Bool { lock.withLock { drew } }
 
+    /// The layer sits over the player's own picture. A tick already drawing when the window closed enqueued its frame
+    /// after the main thread's `flushAndRemoveImage`, and that frame stayed on top for good: back from the window, the
+    /// picture stood still under moving comments while the sound played on (#7377). The layer is cleared again here,
+    /// on the painter's queue, once the last tick is done.
     func stop() {
         lock.withLock { drew = false }
         queue.async { [self] in
             timer?.cancel(); timer = nil
-            last = nil; pool = nil; poolSize = .zero; format = nil; text = nil
+            last = nil; clean = nil; moving = false; prepared = 0; drawn = .invalid; pool = nil; poolSize = .zero; format = nil; text = nil
+            renderer.flush(removingDisplayedImage: true, completionHandler: nil)
+            lock.withLock { drew = false }
         }
     }
 
@@ -441,19 +546,32 @@ private final class OverlayPainter: @unchecked Sendable {
             defer { self.flushes = false }
             return (self.output, self.timed, self.flushes)
         }
-        if flushes { renderer.flush() }
+        if flushes { renderer.flush(); drawn = .invalid }
         guard let output else { return }
-        // A frame a little ahead of now, so it is in the layer before its time comes.
-        let time = output.itemTime(forHostTime: CACurrentMediaTime() + 0.03)
+        // A little ahead of now, so a frame is in the layer before its time comes. The times are even steps whatever the
+        // timer's own unevenness, so the comments move evenly; a late tick makes up for one it missed.
+        let ahead = CACurrentMediaTime() + 0.03
+        if ahead - prepared > Self.step * 3 { prepared = ahead - Self.step }
+        while prepared + Self.step <= ahead {
+            prepared += Self.step
+            prepare(output, at: output.itemTime(forHostTime: prepared), timed: timed)
+        }
+    }
+
+    private func prepare(_ output: AVPlayerItemVideoOutput, at time: CMTime, timed: Bool) {
         var shown = CMTime.invalid
         if output.hasNewPixelBuffer(forItemTime: time),
            let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &shown) {
             last = buffer
             lock.withLock { changed = false }
-            draw(buffer, at: shown.isValid ? shown : time, immediately: !timed)
+            // With comments the frame before this one can be later than the video frame's own time.
+            draw(buffer, at: shown.isValid && !(drawn.isValid && shown <= drawn) ? shown : time, immediately: !timed)
         } else if let last, lock.withLock({ defer { changed = false }; return changed }) {
             // Paused, or between frames: new lines show on the frame already there.
             draw(last, at: time, immediately: true)
+        } else if let last, moving, time.isValid, !drawn.isValid || time > drawn {
+            // Between the video's frames the comments move on. Paused or stalled, the time stands still and nothing is drawn.
+            draw(last, at: time, immediately: !timed)
         }
     }
 
@@ -461,11 +579,37 @@ private final class OverlayPainter: @unchecked Sendable {
         let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
         let size = PictureInPictureFrame.size(width: width, height: height)
         guard size.width > 0, let target = buffer(size) else { return }
-        let image = CIImage(cvPixelBuffer: source)
-            .transformed(by: CGAffineTransform(scaleX: size.width / CGFloat(width), y: size.height / CGFloat(height)))
-        context.render(image, to: target, bounds: CGRect(origin: .zero, size: size), colorSpace: space)
+        func scale(into picture: CVPixelBuffer) {
+            let image = CIImage(cvPixelBuffer: source)
+                .transformed(by: CGAffineTransform(scaleX: size.width / CGFloat(width), y: size.height / CGFloat(height)))
+            context.render(image, to: picture, bounds: CGRect(origin: .zero, size: size), colorSpace: space)
+        }
+        if moving {
+            // Scaled once for each video frame, then only copied for the comments' frames.
+            if clean?.source !== source || clean.map({ CVPixelBufferGetWidth($0.picture) != Int(size.width) || CVPixelBufferGetHeight($0.picture) != Int(size.height) }) ?? true {
+                guard let picture = buffer(size) else { return }
+                scale(into: picture)
+                clean = (source, picture)
+            }
+            if let picture = clean?.picture { copy(picture, to: target) }
+        } else {
+            clean = nil
+            scale(into: target)
+        }
+        drawn = time
         paint(target, size: size, time: time.seconds)
         enqueue(target, at: time, immediately: immediately)
+    }
+
+    /// Copies one picture of the pool to another.
+    private func copy(_ picture: CVPixelBuffer, to target: CVPixelBuffer) {
+        CVPixelBufferLockBaseAddress(picture, .readOnly); CVPixelBufferLockBaseAddress(target, [])
+        defer { CVPixelBufferUnlockBaseAddress(target, []); CVPixelBufferUnlockBaseAddress(picture, .readOnly) }
+        guard let from = CVPixelBufferGetBaseAddress(picture), let to = CVPixelBufferGetBaseAddress(target) else { return }
+        let row = CVPixelBufferGetBytesPerRow(picture), targetRow = CVPixelBufferGetBytesPerRow(target)
+        for y in 0..<min(CVPixelBufferGetHeight(picture), CVPixelBufferGetHeight(target)) {
+            memcpy(to + y * targetRow, from + y * row, min(row, targetRow))
+        }
     }
 
     private func buffer(_ size: CGSize) -> CVPixelBuffer? {
@@ -490,6 +634,7 @@ private final class OverlayPainter: @unchecked Sendable {
     /// The comments, then the subtitles over them, as the player stacks them.
     private func paint(_ target: CVPixelBuffer, size: CGSize, time: Double) {
         let (overlays, rate) = lock.withLock { (self.overlays, self.rate) }
+        moving = false
         guard overlays.danmaku != nil || overlays.styled?.image != nil || !overlays.lines.isEmpty else { return }
         CVPixelBufferLockBaseAddress(target, [])
         defer { CVPixelBufferUnlockBaseAddress(target, []) }
@@ -500,10 +645,16 @@ private final class OverlayPainter: @unchecked Sendable {
         // Core Graphics counts up from the bottom; the comments and the subtitle picture are placed from the top.
         func flipped(_ rect: CGRect) -> CGRect { CGRect(x: rect.minX, y: size.height - rect.maxY, width: rect.width, height: rect.height) }
         if let look = overlays.danmaku, time.isFinite {
-            let sprites = engine.frame(time: time, size: size, scale: 1, area: look.area, textScale: look.textScale, spacing: look.spacing,
+            let sprites = engine.frame(time: time, size: size, scale: 1, area: look.area, textScale: look.textScale * Self.danmakuScale, spacing: look.spacing,
                                        speed: look.speed, scroll: look.scroll, top: look.top, bottom: look.bottom, rate: rate)
+            moving = !sprites.isEmpty
             context.setAlpha(look.opacity)
-            for sprite in sprites { context.draw(sprite.image, in: flipped(sprite.frame)) }
+            for sprite in sprites {
+                // On whole rows of pixels, or each line of text is smeared over two. Sideways it stays exact, for even movement.
+                var frame = sprite.frame
+                frame.origin.y = frame.origin.y.rounded()
+                context.draw(sprite.image, in: flipped(frame))
+            }
             context.setAlpha(1)
         }
         if let styled = overlays.styled, let image = styled.image {

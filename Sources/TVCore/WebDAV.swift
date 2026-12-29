@@ -37,18 +37,23 @@ public actor WebDAV {
             // its own message: "no server answered" sent people looking for a wrong address.
             let code = (error as? URLError)?.code
             Diagnostics.shared.record(.warning, "files", "webdav probe failed scheme=\(parts.scheme ?? "-") code=\(code?.rawValue ?? 0)")
-            if let code, Self.certificateFailures.contains(code) {
-                throw TVError.unsupported(L10n.text("%@ uses a certificate this device doesn't trust, for example a self-signed one. Use the server's http:// address, or give the server a trusted certificate.", host))
-            }
+            if let code, Self.certificateFailures.contains(code) { throw Self.untrusted(host) }
             return nil
         }
         if status == 401 { throw refusal(server) }
         return status == 207 ? server : nil
     }
 
+    /// Every entry point names these the same way, not only `probe`: a saved share whose certificate stops being trusted
+    /// otherwise fails listing with a generic SSL error that points nowhere. -1200 (`secureConnectionFailed`) isn't one:
+    /// a dropped or intercepted connection gives it too, with a perfectly good certificate.
     private static let certificateFailures: Set<URLError.Code> = [
         .serverCertificateUntrusted, .serverCertificateHasUnknownRoot, .serverCertificateHasBadDate, .serverCertificateNotYetValid,
     ]
+
+    private static func untrusted(_ host: String) -> Error {
+        TVError.unsupported(L10n.text("%@ uses a certificate this device doesn't trust, for example a self-signed one. Use the server's http:// address, or give the server a trusted certificate.", host))
+    }
 
     /// Checks a share before it is saved: its root lists with the account given.
     public func check(_ server: AListServer) async throws {
@@ -66,6 +71,7 @@ public actor WebDAV {
     }
 
     func stream(_ server: AListServer, path: String, name: String) async throws -> URL {
+        if (name as NSString).pathExtension.lowercased() == "strm" { return try await strmTarget(server, path: path) }
         guard CloudFile.playsOriginal(name) else { throw CloudFilesError.unsupportedFormat((name as NSString).pathExtension) }
         let source = try await source(server, path: path, name: name)
         // A playlist, or a file whose size the share doesn't tell, plays from its address as it is.
@@ -77,13 +83,67 @@ public actor WebDAV {
         return CloudStreams.register(source) { [self] in try? await self.source(server, path: path, name: name) }
     }
 
+    /// The address a `.strm` file names (#10690): the file is read from the share itself, with the
+    /// share's account, and only its first line that is not a comment counts. The read is bounded:
+    /// a `.strm` is a line of text, and a file that is not one must not be downloaded whole to find
+    /// that out. The address is never logged, as it may carry a token of its own.
+    private func strmTarget(_ server: AListServer, path: String) async throws -> URL {
+        var request = URLRequest(url: ServerAddresses.live(try Self.url(server, path: path, folder: false), server))
+        request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
+        Self.headers(server).forEach { request.setValue($1, forHTTPHeaderField: $0) }
+        let (bytes, response) = try await session.httpBytes(for: request, delegate: KeepAccount.shared)
+        defer { bytes.task.cancel() }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 { throw refusal(server) }
+        guard (200..<300).contains(status) else { throw TVError.http(status) }
+        var data = Data()
+        for try await byte in bytes {
+            data.append(byte)
+            guard data.count <= Self.strmLimit else { throw URLError(.dataLengthExceedsMaximum) }
+        }
+        guard let target = Self.strmAddress(in: data, base: request.url, server: server) else {
+            throw CloudFilesError.unsupportedFormat("strm")
+        }
+        return target
+    }
+
+    /// The most a `.strm` may hold and still be read: room for a long signed address and comments.
+    static let strmLimit = 64 * 1024
+
+    /// The address `data` names, resolved against the `.strm` file's own address when it is a path
+    /// rather than a whole address. Only http and https play. The share's account is put in the
+    /// address only when it leads back to the share's own host over no weaker a scheme, as for a
+    /// playlist above: AVPlayer sends no headers, and another host must never be given the account.
+    static func strmAddress(in data: Data, base: URL?, server: AListServer) -> URL? {
+        let text = String(decoding: data, as: UTF8.self)
+        for line in text.split(whereSeparator: \.isNewline) {
+            let named = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if named.isEmpty || named.hasPrefix("#") { continue }
+            guard let url = URL(string: named, relativeTo: base)?.absoluteURL,
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host() != nil else { return nil }
+            guard !server.username.isEmpty, url.user() == nil,
+                  url.host()?.lowercased() == URL(string: server.address)?.host()?.lowercased(),
+                  !(URL(string: server.address)?.scheme?.lowercased() == "https" && url.scheme?.lowercased() != "https"),
+                  var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+            parts.user = server.username; parts.password = server.password
+            return parts.url ?? url
+        }
+        return nil
+    }
+
     func source(_ server: AListServer, path: String, name: String) async throws -> CloudStreams.Source {
         let size = try await entries(server, path: path, folder: false, depth: 0).first?.size ?? 0
-        return CloudStreams.Source(url: try Self.url(server, path: path, folder: false), headers: Self.headers(server), length: Int(size), name: name)
+        return CloudStreams.Source(url: ServerAddresses.live(try Self.url(server, path: path, folder: false), server), headers: Self.headers(server), length: Int(size), name: name)
     }
 
     private func entries(_ server: AListServer, path: String, folder: Bool, depth: Int) async throws -> [Entry] {
-        let (status, data, _) = try await propfind(server, path: path, folder: folder, depth: depth)
+        let answer: (status: Int, data: Data, url: URL?)
+        do {
+            answer = try await propfind(server, path: path, folder: folder, depth: depth)
+        } catch let error as URLError where Self.certificateFailures.contains(error.code) {
+            throw Self.untrusted(URL(string: server.address)?.host() ?? server.name)
+        }
+        let (status, data, _) = answer
         if status == 207 { return Self.entries(data) }
         Diagnostics.shared.record(.warning, "files", "webdav PROPFIND status=\(status)")
         if status == 401 { throw refusal(server) }
@@ -91,8 +151,7 @@ public actor WebDAV {
     }
 
     private func refusal(_ server: AListServer) -> Error {
-        server.username.isEmpty ? CloudFilesError.signInRequired(server.name)
-            : TVError.unsupported(L10n.text("%@ didn't accept the user name and password.", server.name))
+        server.signInRefused
     }
 
     private func propfind(_ server: AListServer, path: String, folder: Bool, depth: Int) async throws -> (status: Int, data: Data, url: URL?) {
@@ -103,7 +162,7 @@ public actor WebDAV {
         request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
         Self.headers(server).forEach { request.setValue($1, forHTTPHeaderField: $0) }
         request.httpBody = Data(#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#.utf8)
-        let (data, response) = try await session.data(for: request, delegate: KeepAccount.shared)
+        let (data, response) = try await ServerAddresses.data(for: request, of: server, session: session, delegate: KeepAccount.shared)
         return ((response as? HTTPURLResponse)?.statusCode ?? 0, data, response.url)
     }
 

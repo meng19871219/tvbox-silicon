@@ -27,12 +27,23 @@ struct SearchCard: Identifiable, Sendable {
     /// "4K", "1080P HDR": what the best copy says of its picture.
     var quality: String? { VideoQualityHint.label(best.video.name + " " + best.video.remarks) }
 
+    /// Every recognized media server with a copy, not just the best-ranked source. Stable order and
+    /// one badge per kind even when several configured servers returned the work.
+    var mediaServers: [CloudFilesSource.MediaServerKind] {
+        let kinds = Set(posters.compactMap { CloudFilesSource.mediaServerKind(of: $0.site) })
+        return CloudFilesSource.MediaServerKind.allCases.filter { kinds.contains($0) }
+    }
+
     /// What goes under the card: the source for a single copy; for several, how many and the best picture.
     var caption: String { caption(withYear: showsYear) }
 
     /// A row already gives the year on a line of its own, so its caption never repeats it.
     func caption(withYear: Bool) -> String {
-        guard posters.count > 1 else { return SourceLabel(best.site.name).text }
+        // One copy: its source, and how long it runs when it says (#7409).
+        guard posters.count > 1 else {
+            return [SourceLabel(best.site.name).text, best.video.durationMinutes.map { L10n.text("%lld min", $0) }]
+                .compactMap { $0 }.joined(separator: " · ")
+        }
         // Three short parts don't fit under a phone's poster: the year, when it's needed, wins over the picture.
         return (withYear ? [year, L10n.text("%lld sources", posters.count)] : [L10n.text("%lld sources", posters.count), quality]).compactMap { $0 }.joined(separator: " · ")
     }
@@ -58,6 +69,38 @@ struct SearchCard: Identifiable, Sendable {
     }
 }
 
+/// Kept separate from the caption: narrow poster columns already use its single line for source
+/// count and quality (or year). Wrap badges rather than dropping either brand when both have a copy.
+struct SearchMediaServerBadges: View {
+    let kinds: [CloudFilesSource.MediaServerKind]
+
+    var body: some View {
+        if !kinds.isEmpty {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    ForEach(kinds, id: \.self) { kind in
+                        badge(kind).fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(kinds, id: \.self) { kind in
+                        badge(kind).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func badge(_ kind: CloudFilesSource.MediaServerKind) -> some View {
+        Text(verbatim: kind.label)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(Color.accentColor.opacity(0.16), in: Capsule())
+    }
+}
+
 /// Every source's copy of one work, best first: the sharpest picture the source admits to, then the healthy
 /// sources. Choosing one opens it as the results page would.
 struct SearchWorkSourcesView: View {
@@ -67,6 +110,8 @@ struct SearchWorkSourcesView: View {
     @AppStorage(MediaBadgeSetting.key) private var showsMediaBadges = true
     let card: SearchCard
     let config: Subscription
+    /// Which subscription each copy's source came from, shown under the source's name when there are several (#7895).
+    var owners = SubscriptionOwners()
     /// Copies whose source the viewer hasn't hidden; hiding one from its row (#4385) takes it off this page too.
     private var visiblePosters: [SearchPoster] {
         card.posters.filter { !store.hiddenSources.contains($0.site, origin: config.origin) }
@@ -82,7 +127,10 @@ struct SearchWorkSourcesView: View {
                             CatalogDestination(video: item.video, client: CatalogClient(site: item.site, origin: config.origin, jarURL: config.spiderURL))
                         } label: { row(item) }
                         .glassRow()
-                        .contextMenu { HideSourceButton(site: item.site, origin: config.origin) }
+                        .contextMenu {
+                            HideSourceButton(site: item.site, origin: config.origin)
+                            SourceHistoryMenu(site: item.site, origin: config.origin)
+                        }
                         .accessibilityIdentifier("search.work.source")
                     }
                 }
@@ -93,6 +141,9 @@ struct SearchWorkSourcesView: View {
         }
         .screenBackdrop()
         .screenTitle(card.title)
+        #if !os(tvOS)
+        .modifier(DiscoverToastHost())
+        #endif
     }
 
     private var rowSpacing: CGFloat {
@@ -114,28 +165,39 @@ struct SearchWorkSourcesView: View {
     private var header: some View {
         let video = card.best.video
         let detail = [video.year, video.category?.split(separator: ",").first.map(String.init)].compactMap { $0 }.filter { !$0.isEmpty }
-        return HStack(alignment: .bottom, spacing: 18) {
-            Color.clear.frame(width: posterWidth, height: posterWidth * 1.5)
-                .overlay { PosterImage(url: card.cover.poster, headers: card.cover.posterHeaders) }
-                .posterClip(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            VStack(alignment: .leading, spacing: 6) {
-                #if os(tvOS)
-                // The TV's page title is a small label at the top; the work's name leads here, beside its cover.
-                Text(card.title).font(.title2.weight(.bold)).lineLimit(2)
-                #endif
-                if !detail.isEmpty {
-                    Text(detail.joined(separator: " · ")).font(.subheadline).foregroundStyle(.secondary)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .bottom, spacing: 18) {
+                Color.clear.frame(width: posterWidth, height: posterWidth * 1.5)
+                    .overlay { PosterImage(url: card.cover.poster, headers: card.cover.posterHeaders) }
+                    .posterClip(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                VStack(alignment: .leading, spacing: 6) {
+                    #if os(tvOS)
+                    // The TV's page title is a small label at the top; the work's name leads here, beside its cover.
+                    Text(card.title).font(.title2.weight(.bold)).lineLimit(2)
+                    #endif
+                    if !detail.isEmpty {
+                        Text(detail.joined(separator: " · ")).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Text(L10n.text("%lld sources", visiblePosters.count)).font(.headline)
                 }
-                Text(L10n.text("%lld sources", visiblePosters.count)).font(.headline)
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            #if !os(tvOS)
+            // Only this visible copy's existing match, never a search by the group's displayed name. If it
+            // has no fresh match, choosing a source opens its normal detail lookup and the same follow action.
+            if let best = visiblePosters.first, best.video.action == nil, !best.video.isFolder,
+               TMDBLookup.applies(to: best.site) {
+                SearchFollowControl(key: TMDBMatchStore.key(source: best.site.key, video: best.video.id),
+                                    cacheOnly: true)
+            }
+            #endif
         }
     }
 
     private func row(_ item: SearchPoster) -> some View {
         let video = item.video
         let quality = VideoQualityHint.label(video.name + " " + video.remarks)
-        let detail = [video.remarks, video.year ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        let detail = [video.remarks, video.year ?? "", video.durationMinutes.map { L10n.text("%lld min", $0) } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
         let badges = showsMediaBadges ? MediaTags(video.displayName + " " + video.remarks).badges : []
         return HStack(alignment: .center, spacing: 14) {
             Color.clear.frame(width: posterWidth / 2, height: posterWidth * 0.75)
@@ -145,6 +207,13 @@ struct SearchWorkSourcesView: View {
                 HStack(spacing: 6) {
                     Text(SourceLabel(item.site.name).text).font(.headline).lineLimit(1)
                     SourceHealthDot(status: store.health(of: item.site))
+                }
+                if let kind = CloudFilesSource.mediaServerKind(of: item.site) {
+                    SearchMediaServerBadges(kinds: [kind])
+                }
+                // Whose source it is: two subscriptions often bring sources of the same name (#7895).
+                if let owner = owners.shown(for: item.site) {
+                    Text(owner).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 // The copy's own title: 【4K高码】, [国语] and the like tell copies apart.
                 Text(video.displayName).font(.subheadline).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading)
@@ -172,6 +241,106 @@ struct SearchWorkSourcesView: View {
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
+
+#if !os(tvOS)
+/// The confirmed work's name is shown alongside the action so adding it is deliberate. The multi-source page
+/// reads one current cached answer; the opened detail page supplies the existing lookup instead. Neither
+/// path starts another TMDB lookup or writes a choice or cache.
+struct SearchFollowControl: View {
+    @Environment(Store.self) private var store
+    let key: String
+    var details: TMDBMatch.Details? = nil
+    var answer: TMDBMatch.Answer? = nil
+    var cacheOnly = false
+
+    private struct Context: Equatable {
+        let key: String
+        let origin: SubscriptionImportCheck.Origin
+        let privateSession: UUID?
+        let details: TMDBMatch.Details?
+        let answer: TMDBMatch.Answer?
+        let cacheOnly: Bool
+    }
+
+    @State private var confirmed: TMDBCatalog.Item?
+    @State private var resolvedContext: Context?
+    @State private var pending: Task<Void, Never>?
+    @State private var intent: UUID?
+
+    private var context: Context {
+        Context(key: key, origin: store.importOrigin, privateSession: Incognito.shared.sessionID,
+                details: details, answer: answer, cacheOnly: cacheOnly)
+    }
+
+    var body: some View {
+        let current = context
+        VStack(alignment: .leading, spacing: 0) {
+            if resolvedContext == current, let item = confirmed {
+                let following = store.followedShows.contains(item.id)
+                Button {
+                    toggle(item, wasFollowing: following, context: current)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: following ? "calendar.badge.checkmark" : "calendar.badge.plus")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.text(following ? "Unfollow Show" : "Follow Show"))
+                            Text([item.displayName, item.year.map(String.init)].compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                    }
+                }
+                .controlButton()
+                .disabled(intent != nil)
+                .accessibilityHint(L10n.text(following ? "Removes it from My Shows." : "Adds it to My Shows."))
+                .accessibilityIdentifier("search.followShow")
+            }
+        }
+        .task(id: current) {
+            cancelAction()
+            confirmed = nil
+            resolvedContext = nil
+            let item = await resolve(current)
+            guard !Task.isCancelled, context == current else { return }
+            confirmed = item
+            resolvedContext = current
+        }
+        .onChange(of: current) { _, _ in cancelAction() }
+        .onDisappear { cancelAction(); confirmed = nil; resolvedContext = nil }
+    }
+
+    private func resolve(_ context: Context) async -> TMDBCatalog.Item? {
+        let answer = context.cacheOnly ? await TMDBMatchStore.shared.answer(for: context.key) : context.answer
+        let choice = await TMDBMatchStore.shared.choice(for: context.key)
+        return SearchFollow.item(details: context.cacheOnly ? answer?.details : context.details,
+                                 choice: choice, answer: answer)
+    }
+
+    private func toggle(_ item: TMDBCatalog.Item, wasFollowing: Bool, context asked: Context) {
+        guard intent == nil else { return }
+        let id = UUID()
+        intent = id
+        pending = Task {
+            defer {
+                if intent == id { intent = nil; pending = nil }
+            }
+            let fresh = await resolve(asked)
+            guard !Task.isCancelled, intent == id, context == asked, store.importOrigin == asked.origin,
+                  Incognito.shared.sessionID == asked.privateSession, TMDBMatch.enabled else { return }
+            // Re-read the explicit choice after the tap: another page may have changed or rejected the match.
+            guard let fresh, fresh.id == item.id else { confirmed = fresh; return }
+            // Explicit following is allowed in Incognito (as on Discover); it is not browsing history.
+            guard store.followedShows.contains(item.id) == wasFollowing else { return }
+            DiscoverFollowing.toggle(fresh, in: store)
+        }
+    }
+
+    private func cancelAction() {
+        pending?.cancel()
+        pending = nil
+        intent = nil
+    }
+}
+#endif
 
 /// ✨ AI Sort on the search page: the assistant's model orders the cards (`SearchAIRanking`). Offered only when the
 /// assistant is on and connected, so it never asks anyone to set something up.

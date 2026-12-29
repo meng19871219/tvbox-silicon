@@ -170,3 +170,58 @@ private func labels(_ names: [String], language: String = "zh-Hans") -> [String]
     // No distinguishing part: nil, so the caller keeps the bare name (Apple TV truncates it as before).
     #expect(EpisodeLabels.pickerTitle("[4.7GB]2026….mkv", label: nil) == nil)
 }
+
+@Test func scrambledEpisodeLinesArePutInNumberOrder() {
+    func line(_ names: [String]) -> [String] {
+        EpisodeLabels.inNumberOrder(names.enumerated().map {
+            Episode(id: "0-\($0.offset)", name: $0.element, address: "a\($0.offset)", flag: "夸克原画")
+        }).map(\.name)
+    }
+    // #7550: a drive line came back E01, E08, … — neither ascending nor descending.
+    #expect(line(["E01.mp4【LIZOHAI-26】", "E08.mp4【LIZOHAI-26】", "E02.mp4【LIZOHAI-26】", "E03.mp4【LIZOHAI-26】"])
+            == ["E01.mp4【LIZOHAI-26】", "E02.mp4【LIZOHAI-26】", "E03.mp4【LIZOHAI-26】", "E08.mp4【LIZOHAI-26】"])
+    #expect(line(["第2集", "第10集", "第1集"]) == ["第1集", "第2集", "第10集"])
+    #expect(line(["02", "10", "01"]) == ["01", "02", "10"])
+    #expect(line(["Show.S01E02.mkv", "Show.S02E01.mkv", "Show.S01E01.mkv"])
+            == ["Show.S01E01.mkv", "Show.S01E02.mkv", "Show.S02E01.mkv"])
+    // Two copies of one episode stay in the source's relative order.
+    #expect(line(["E02 4K.mkv", "E01.mkv", "E02 1080p.mkv"]) == ["E01.mkv", "E02 4K.mkv", "E02 1080p.mkv"])
+}
+
+@Test func orderedAndUnnumberedEpisodeLinesKeepTheSourceOrder() {
+    func line(_ names: [String]) -> [String] {
+        EpisodeLabels.inNumberOrder(names.enumerated().map {
+            Episode(id: "0-\($0.offset)", name: $0.element, address: "a\($0.offset)", flag: "line")
+        }).map(\.name)
+    }
+    #expect(line(["E01.mkv", "E02.mkv", "E03.mkv"]) == ["E01.mkv", "E02.mkv", "E03.mkv"])
+    // Newest first is a source's choice, not disorder: the pickers' reverse button turns it around.
+    #expect(line(["E03.mkv", "E02.mkv", "E01.mkv"]) == ["E03.mkv", "E02.mkv", "E01.mkv"])
+    // An unnumbered name (a trailer) anywhere leaves the whole line as listed.
+    #expect(line(["E02.mkv", "预告.mkv", "E01.mkv"]) == ["E02.mkv", "预告.mkv", "E01.mkv"])
+    #expect(line(["2026.11.12-第5期下.mkv", "2026.11.05-第4期.mkv", "2026.11.19-第6期.mkv"])
+            == ["2026.11.12-第5期下.mkv", "2026.11.05-第4期.mkv", "2026.11.19-第6期.mkv"])
+    // Seasons on some names only are not one sequence.
+    #expect(line(["S01E02.mkv", "E01.mkv", "S01E01.mkv"]) == ["S01E02.mkv", "E01.mkv", "S01E01.mkv"])
+}
+
+@Test func episodeLabelsNeverReadACodecAsAnEpisode() {
+    // #9968: the film's name ends with its codec, and the player's title said 第265集.
+    let film = "复.联.4.(2019).Encore.2160p.Disney+.WEB-DL.DD5.1.Atmos.DV.HDR.H.265.mkv【F 复C----者联M5 (2026)/妇-连-1-4部/妇-连 4】"
+    #expect(EpisodeLabels.historyLabel(film, language: "zh-Hans") == film)
+    #expect(labels([film]) == nil)
+    // Two copies that differ only in it.
+    #expect(labels(["Encore.2160p.WEB-DL.H.264.mkv", "Encore.2160p.WEB-DL.H.265.mkv"]) == nil)
+    #expect(labels(["Encore.2160p.WEB-DL.x264.mkv", "Encore.2160p.WEB-DL.x265.mkv"]) == nil)
+    // Episodes beside a codec, and a real episode 265, are still read.
+    #expect(labels(["Show.H.265.01.mkv", "Show.H.265.02.mkv"]) == ["第1集", "第2集"])
+    #expect(EpisodeLabels.historyLabel("Show.265.mkv", language: "zh-Hans") == "第265集")
+}
+
+/// The codec written with a hyphen, too (#9968).
+@Test func aHyphenatedCodecIsNoEpisode() {
+    #expect(EpisodeLabels.historyLabel("Movie.2025.1080p.H-265.mkv", language: "zh-Hans") == "Movie.2025.1080p.H-265.mkv")
+    #expect(EpisodeLabels.labels(names: ["Movie.2025.1080p.H-264.mkv", "Movie.2025.1080p.H-265.mkv"], language: "zh-Hans") == nil)
+    #expect(TMDBMatch.episodeNumber("Movie.2025.1080p.WEB-DL.H-265.mkv") == nil)
+    #expect(EpisodeLabels.historyLabel("Some.Show.S01E05.2160p.H-265.mkv", language: "zh-Hans") == "第5集")
+}

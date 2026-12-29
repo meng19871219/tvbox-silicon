@@ -123,7 +123,7 @@ import WidgetKit
     // MARK: Library
 
     private func publishLibrary() async {
-        guard let store, let storage, !Incognito.shared.isOn else { return }
+        guard let store, let storage, !Incognito.shared.covers(.video) else { return }
         let profile = store.profile, id = profile.id
         let locks = AppLockSettings.shared
         let hidden = store.hiddenSections
@@ -148,7 +148,8 @@ import WidgetKit
             snapshot.channels = channels.map(\.item); snapshot.likedSongs = songs.map(\.item); snapshot.upNext = upNext.map(\.item)
         }
 
-        let comics = locks.isAppLockOn ? [] : WidgetItems.comics(MangaStore.shared.history)
+        // Comics are the open profile's now (#7714): a locked profile's stay out, as its videos do.
+        let comics = locks.isAppLockOn || snapshot.locked ? [] : WidgetItems.comics(MangaStore.shared.history)
         let novels = locks.isAppLockOn ? [] : WidgetItems.novels(NovelStore.shared.shelf)
         let airingToday = currentAiring(language: TMDBMatch.language)
         entries += comics + novels + airingToday
@@ -167,7 +168,7 @@ import WidgetKit
         shared.comics = clear(shared.comics); shared.novels = clear(shared.novels); shared.airingToday = clear(shared.airingToday)
 
         // A profile switch can land while the thumbnails load: that profile writes its own snapshot next.
-        guard store.profile.id == id, !Incognito.shared.isOn else { return }
+        guard store.profile.id == id, !Incognito.shared.covers(.video) else { return }
         var kinds = Set<WidgetKind>()
         let previous = writtenProfiles[id] ?? storage.readProfile(id)
         if !Self.same(previous, snapshot) {
@@ -265,7 +266,7 @@ import WidgetKit
         guard let store, let storage else { return }
         let music = store.music
         let track = music.track
-        let incognito = Incognito.shared.isOn
+        let incognito = !Incognito.remembers(playing: track?.source?.context)
         var now = WidgetNowPlaying(isPlaying: music.isPlaying, isPrivate: incognito && track != nil,
                                    canPlay: track != nil || music.library.resumePoint != nil)
         if let track, !incognito {

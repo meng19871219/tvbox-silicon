@@ -290,7 +290,7 @@ import TVCore
                 },
 
             AppTool("music_playlist_add", .change, """
-                Adds songs to the end of one of the viewer's playlists: track_ids from music_search (or favorites), and/or \
+                Adds songs to the top of one of the viewer's playlists: track_ids from music_search (or favorites), and/or \
                 a collection_id to add an album's or a catalog playlist's songs. Songs already in it are skipped.
                 """, Schema.object([
                     "playlist_id": Schema.string("A playlist from music_playlists or music_playlist_create."),
@@ -384,7 +384,7 @@ import TVCore
                 ], required: ["query"])) { args in
                     try context.require(.manga)
                     let query = try args.requiredString("query")
-                    let sources = MangaStore.shared.sources
+                    let sources = MangaStore.shared.visibleSources
                     guard !sources.isEmpty else { throw AgentToolError("No comic sources are installed.") }
                     var found: [JSONValue] = [], cards: [AgentCard] = [], failures = 0
                     // Every source at once, each with its own time limit.
@@ -392,10 +392,12 @@ import TVCore
                         Task { () -> (String, [MangaComic]?) in
                             do {
                                 let comics = try await AgentToolKit.withTimeout(20, "The source") {
-                                    let info = try await MangaRuntime.shared.info(source.key)
-                                    guard info.canSearch else { return [MangaComic]() }
-                                    return try await MangaRuntime.shared.search(source.key, keyword: query,
-                                                                                options: MangaOptionRows.defaults(info.searchOptions).map(Optional.some), cursor: nil).comics
+                                    try await MangaRuntime.shared.holding(source.key) { () async throws -> [MangaComic] in
+                                        let info = try await MangaRuntime.shared.info(source.key)
+                                        guard info.canSearch else { return [MangaComic]() }
+                                        return try await MangaRuntime.shared.search(source.key, keyword: query,
+                                                                                    options: MangaOptionRows.defaults(info.searchOptions).map(Optional.some), cursor: nil).comics
+                                    }
                                 }
                                 return (source.name, comics)
                             } catch { return (source.name, nil) }

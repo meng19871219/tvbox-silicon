@@ -26,6 +26,16 @@ public struct FeedSubscription: Codable, Hashable, Sendable, Identifiable {
     /// The OPML folder the feed was imported under, as a path ("News / Tech"); nil for a feed
     /// added on its own, or imported before folders were kept, until its list is imported again.
     public var folder: String?
+    /// Whether a script makes this feed (`FeedScript`); nil for an RSS or Atom feed.
+    public var isScript: Bool?
+    /// The script's categories with their filters, as its home answer gave them (`FeedScript.menu`).
+    public var menu: String?
+    /// How many pages the script's own list has; nil when it says nothing, which means one.
+    public var pages: Int?
+    /// The script lists its articles in categories only: it has no list of its own.
+    public var categoriesOnly: Bool?
+    /// The categories a script offers, in its order; decoded each time, so read once per use.
+    public var categories: [Category] { FeedScript.categories(menu: menu, origin: address) }
     public var id: URL { address }
     public var isEnabled: Bool { enabled ?? true }
     public var isFailed: Bool { lastFailedAt != nil }
@@ -50,22 +60,38 @@ public struct FeedArticle: Hashable, Sendable, Identifiable {
     public var feed: URL
     public var item: FeedDocument.Item
     public var read: Bool
-    public var id: String { feed.absoluteString + "\n" + item.id }
+    public var id: String { Self.id(item.id, in: feed) }
+    static func id(_ item: String, in feed: URL) -> String { feed.absoluteString + "\n" + item }
 
     public init(feed: URL, item: FeedDocument.Item, read: Bool = false) {
         self.feed = feed; self.item = item; self.read = read
     }
 }
 
+/// Which of a list's articles the RSS page shows (#6881): all of them, or only the unread ones, as
+/// NetNewsWire's Unread feed does. Read state is asked per article, because the page's own changes
+/// since the list was read count too.
+public enum FeedArticleFilter {
+    public static func shown(_ articles: [FeedArticle], unreadOnly: Bool,
+                             isRead: (FeedArticle) -> Bool) -> [FeedArticle] {
+        unreadOnly ? articles.filter { !isRead($0) } : articles
+    }
+}
+
 /// One feed an OPML list names: the outline's name for it, the address to fetch (`xmlUrl`), and
 /// the folder outlines it sits under, as a path ("News / Tech"), when it sits under any.
 public struct FeedOutline: Hashable, Sendable {
+    /// What an outline holds: an article feed, or a podcast when it says `type="podcast"`.
+    /// Anything else (no type, `type="rss"`, a type this app doesn't know) is an article feed,
+    /// as OPML lists have always been read.
+    public enum Kind: String, Hashable, Sendable { case article, podcast }
     public var title: String
     public var address: URL
     public var folder: String?
+    public var kind: Kind
 
-    public init(title: String, address: URL, folder: String? = nil) {
-        self.title = title; self.address = address; self.folder = folder
+    public init(title: String, address: URL, folder: String? = nil, kind: Kind = .article) {
+        self.title = title; self.address = address; self.folder = folder; self.kind = kind
     }
 }
 
@@ -118,8 +144,10 @@ public enum OPMLParser {
                   address.scheme == "http" || address.scheme == "https", address.host != nil,
                   seen.insert(address.absoluteString).inserted else { return }
             let folder = enclosing.compactMap { $0 }.joined(separator: " / ")
+            let kind: FeedOutline.Kind = fields["type"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() == "podcast" ? .podcast : .article
             outlines.append(FeedOutline(title: name ?? address.host() ?? text, address: address,
-                                        folder: folder.isEmpty ? nil : folder))
+                                        folder: folder.isEmpty ? nil : folder, kind: kind))
         }
 
         func parser(_ parser: XMLParser, didEndElement element: String, namespaceURI: String?,
@@ -188,6 +216,23 @@ public final class FeedLibrary: @unchecked Sendable {
     /// Serialises the read-modify-write of article files, so two changes to one feed never lose either.
     private let fileLock = NSLock()
     private var listed: [FeedSubscription]
+    /// Articles a script listed that aren't saved (`FeedBrowser`), in full, so the reader can open them: the ones
+    /// listed last, by `FeedArticle.id`. An older one is asked of the script again when it is opened.
+    private var visited: [String: FeedDocument.Item] = [:]
+    private var visitedOrder: [String] = []
+    private static let maxVisited = 400
+    /// The starred articles (#6881) as lists show them, starred last first. Each is kept in full in `Starred/` too: its
+    /// feed drops it in time, and a star is there to find the article again. Guarded by `lock`.
+    private var starred: [Starred] = []
+    private struct Starred: Codable {
+        var feed: URL
+        var item: FeedDocument.Item
+        var id: String { FeedArticle.id(item.id, in: feed) }
+    }
+    private var starredFile: URL { root.appendingPathComponent("starred.json") }
+    private func starredFile(_ id: String) -> URL {
+        root.appendingPathComponent("Starred", isDirectory: true).appendingPathComponent(PluginChecksum.sha256(Data(id.utf8)) + ".json")
+    }
     private let root: URL
     private var feedsFile: URL { root.appendingPathComponent("feeds.json") }
     private func file(_ address: URL, in folder: String) -> URL {
@@ -200,6 +245,7 @@ public final class FeedLibrary: @unchecked Sendable {
         self.root = root
         listed = (try? JSONDecoder().decode([FeedSubscription].self,
                                              from: Data(contentsOf: root.appendingPathComponent("feeds.json")))) ?? []
+        starred = (try? JSONDecoder().decode([Starred].self, from: Data(contentsOf: root.appendingPathComponent("starred.json")))) ?? []
         // A list saved before it kept unread counts: count them once, off the main thread, a feed at a time.
         let uncounted = listed.filter { $0.unread == nil }.map(\.address)
         if !uncounted.isEmpty {
@@ -236,10 +282,12 @@ public final class FeedLibrary: @unchecked Sendable {
     /// The newest `limit` articles across every feed (or only the feeds in `among`), for lists. The feeds are
     /// read one at a time and only the newest `limit` are kept between them, so a large directory of feeds
     /// never sits in memory together.
-    public func newestArticles(limit: Int, among: Set<URL>? = nil) -> [FeedArticle] {
+    /// `unreadOnly`: only the unread ones (#6881), so older unread articles are found past a run of read ones.
+    public func newestArticles(limit: Int, among: Set<URL>? = nil, unreadOnly: Bool = false) -> [FeedArticle] {
         var kept: [FeedArticle] = []
         for feed in subscriptions where feed.updated != nil && (among?.contains(feed.address) ?? true) {
-            kept = Array(Self.newestFirst(kept + articles(in: feed.address)).prefix(limit))
+            let articles = FeedArticleFilter.shown(articles(in: feed.address), unreadOnly: unreadOnly, isRead: \.read)
+            kept = Array(Self.newestFirst(kept + articles).prefix(limit))
         }
         return kept
     }
@@ -252,7 +300,123 @@ public final class FeedLibrary: @unchecked Sendable {
     public func item(_ id: String, in feed: URL) -> FeedDocument.Item? {
         (try? Data(contentsOf: file(feed, in: "Articles")))
             .flatMap { try? JSONDecoder().decode(Cache.self, from: $0) }?
-            .items.first { $0.id == id }
+            .items.first { $0.id == id } ?? lock.withLock { visited[FeedArticle.id(id, in: feed)] }
+            ?? (try? Data(contentsOf: starredFile(FeedArticle.id(id, in: feed)))).flatMap { try? JSONDecoder().decode(Starred.self, from: $0).item }
+    }
+
+    // MARK: Starred articles
+
+    public var starredIDs: Set<String> { lock.withLock { Set(starred.map(\.id)) } }
+
+    /// The starred articles, starred last first, whether or not their feeds still have them. Reads files: call it off
+    /// the main thread.
+    public func starredArticles() -> [FeedArticle] {
+        let kept = lock.withLock { starred }
+        let read = Dictionary(uniqueKeysWithValues: Set(kept.map(\.feed)).map { ($0, Set(listCache($0).read)) })
+        return kept.map { FeedArticle(feed: $0.feed, item: $0.item, read: read[$0.feed]?.contains($0.item.id) == true) }
+    }
+
+    /// Stars an article, keeping a copy of it, or takes the star and the copy away. Works on files: call it off the main thread.
+    public func setStarred(_ on: Bool, _ article: FeedArticle) {
+        let file = starredFile(article.id)
+        fileLock.withLock {
+            if on {
+                let full = Starred(feed: article.feed, item: item(article.item.id, in: article.feed) ?? article.item)
+                try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if let data = try? JSONEncoder().encode(full) { try? data.write(to: file, options: .atomic) }
+            } else {
+                try? FileManager.default.removeItem(at: file)
+            }
+            lock.withLock {
+                starred.removeAll { $0.id == article.id }
+                if on { starred.insert(Starred(feed: article.feed, item: article.item.listing), at: 0) }
+                saveStarredLocked()
+            }
+        }
+    }
+
+    /// Callers hold `lock`.
+    private func saveStarredLocked() {
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(starred) { try? data.write(to: starredFile, options: .atomic) }
+    }
+
+    /// A removed feed's starred articles go with its others. Callers hold `fileLock`.
+    private func removeStarred(of feeds: Set<URL>) {
+        let gone: [String] = lock.withLock {
+            let gone = starred.filter { feeds.contains($0.feed) }.map(\.id)
+            guard !gone.isEmpty else { return [] }
+            starred.removeAll { feeds.contains($0.feed) }
+            saveStarredLocked()
+            return gone
+        }
+        for id in gone { try? FileManager.default.removeItem(at: starredFile(id)) }
+    }
+
+    /// Keeps articles a script just listed at hand for the reader, and returns them as lists show them. Reads a file:
+    /// call it off the main thread.
+    func visit(_ items: [FeedDocument.Item], in feed: URL) -> [FeedArticle] {
+        let read = Set(listCache(feed).read)
+        lock.withLock {
+            for item in items {
+                let key = FeedArticle.id(item.id, in: feed)
+                var item = item
+                if let kept = visited[key] { item.content = item.content ?? kept.content } else { visitedOrder.append(key) }
+                visited[key] = item
+            }
+            for key in visitedOrder.prefix(max(0, visitedOrder.count - Self.maxVisited)) { visited[key] = nil }
+            visitedOrder.removeFirst(max(0, visitedOrder.count - Self.maxVisited))
+        }
+        return items.map { FeedArticle(feed: feed, item: $0.listing, read: read.contains($0.id)) }
+    }
+
+    /// The saved articles whose title, author or short summary has `words`, newest first. Reads files: call it off the
+    /// main thread.
+    public func search(_ words: String, among: Set<URL>, limit: Int) -> [FeedArticle] {
+        var found: [FeedArticle] = []
+        for feed in subscriptions where feed.updated != nil && among.contains(feed.address) {
+            if Task.isCancelled { return [] }
+            let matches = articles(in: feed.address).filter { article in
+                [article.item.title, article.item.author, article.item.summary].contains { $0?.localizedStandardContains(words) == true }
+            }
+            if !matches.isEmpty { found = Array(Self.newestFirst(found + matches).prefix(limit)) }
+        }
+        return found
+    }
+
+    /// One article's paragraphs for the reader. A script's feed can list articles without their text: it is asked for
+    /// it the first time one is opened, and the text is kept with the article. When that fails, the summary shows.
+    public func paragraphs(of id: String, in feed: URL, http: HTTPClient = HTTPClient()) async -> [String]? {
+        let item = item(id, in: feed), isScript = subscription(feed)?.isScript == true
+        // A script's article that is neither saved nor among the last listed is still the script's to give.
+        guard item != nil || isScript else { return nil }
+        guard item?.content == nil, isScript else { return item?.paragraphs }
+        do {
+            guard let content = try await FeedScript.content(of: id, feed: feed, http: http) else { return item?.paragraphs }
+            keep(content, of: id, in: feed)
+            return HTMLText.paragraphs(content)
+        } catch {
+            if !(error is CancellationError), !Task.isCancelled {
+                Diagnostics.shared.failure("feed.article", "host=\(feed.host() ?? "-")", error)
+            }
+            return item?.paragraphs
+        }
+    }
+
+    /// Keeps an article's text once it came; lists hold none, so nothing on screen changes.
+    func keep(_ content: String, of id: String, in feed: URL) {
+        lock.withLock { visited[FeedArticle.id(id, in: feed)]?.content = content }
+        fileLock.withLock {
+            let copy = starredFile(FeedArticle.id(id, in: feed))
+            if var kept = (try? Data(contentsOf: copy)).flatMap({ try? JSONDecoder().decode(Starred.self, from: $0) }) {
+                kept.item.content = content
+                if let data = try? JSONEncoder().encode(kept) { try? data.write(to: copy, options: .atomic) }
+            }
+            var cache = fullCache(feed)
+            guard let index = cache.items.firstIndex(where: { $0.id == id }) else { return }
+            cache.items[index].content = content
+            write(cache, for: feed)
+        }
     }
 
     public func unreadCount(in feed: URL) -> Int { subscription(feed)?.unread ?? 0 }
@@ -278,6 +442,10 @@ public final class FeedLibrary: @unchecked Sendable {
             if let site = document.link { next.site = site }
             if let summary = document.summary { next.summary = summary }
             if let image = document.image { next.image = image }
+            next.isScript = document.isScript
+            next.menu = document.menu
+            next.pages = document.pages
+            next.categoriesOnly = document.menu != nil && document.items.isEmpty ? true : nil
             next.updated = Date()
             next.unread = unread
             next.lastError = nil
@@ -340,8 +508,34 @@ public final class FeedLibrary: @unchecked Sendable {
         fileLock.withLock {
             try? FileManager.default.removeItem(at: file(address, in: "Articles"))
             try? FileManager.default.removeItem(at: file(address, in: "Lists"))
+            removeStarred(of: [address])
         }
         changed(articles: true)
+    }
+
+    /// Removes several feeds at once (the podcasts an OPML list moves to Music › Podcasts),
+    /// with one save and one change notice however many there are. Addresses that aren't
+    /// subscribed are skipped; returns how many were removed.
+    @discardableResult
+    public func remove(_ addresses: Set<URL>) -> Int {
+        guard !addresses.isEmpty else { return 0 }
+        let removed: [URL] = lock.withLock {
+            let gone = listed.map(\.address).filter { addresses.contains($0) }
+            guard !gone.isEmpty else { return [] }
+            listed.removeAll { addresses.contains($0.address) }
+            saveLocked()
+            return gone
+        }
+        guard !removed.isEmpty else { return 0 }
+        fileLock.withLock {
+            for address in removed {
+                try? FileManager.default.removeItem(at: file(address, in: "Articles"))
+                try? FileManager.default.removeItem(at: file(address, in: "Lists"))
+            }
+            removeStarred(of: Set(removed))
+        }
+        changed(articles: true)
+        return removed.count
     }
 
     /// Turns a feed on or off. An off feed is not refreshed and its saved articles leave All Feeds
@@ -381,6 +575,7 @@ public final class FeedLibrary: @unchecked Sendable {
         do {
             let (data, finalURL) = try await http.get(address, headers: ["User-Agent": HTTPClient.subscriptionUserAgent],
                                                       fresh: true, limit: Self.fetchLimit)
+            if let document = try await FeedScript.read(data, origin: finalURL, http: http) { return add(address, document: document) }
             return add(address, document: try FeedParser.parse(data, baseURL: finalURL))
         } catch {
             recordFailure(address, message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
@@ -390,12 +585,16 @@ public final class FeedLibrary: @unchecked Sendable {
 
     // MARK: Read state
 
-    public func setRead(_ read: Bool, feed: URL, item: String) {
+    public func setRead(_ read: Bool, feed: URL, item: String) { setRead(read, feed: feed, items: [item]) }
+
+    public func setRead(_ read: Bool, feed: URL, items: [String]) {
         updateReadState(of: feed) { cache in
+            let changed = Set(items)
             if read {
-                if !cache.read.contains(item) { cache.read.append(item) }
+                let known = Set(cache.read)
+                cache.read += items.filter { !known.contains($0) }
             } else {
-                cache.read.removeAll { $0 == item }
+                cache.read.removeAll(where: changed.contains)
             }
         }
     }
@@ -437,7 +636,12 @@ public final class FeedLibrary: @unchecked Sendable {
     private static func merged(existing: [FeedDocument.Item], incoming: [FeedDocument.Item]) -> [FeedDocument.Item] {
         var seen = Set<String>()
         var items: [FeedDocument.Item] = []
-        for item in incoming + existing where seen.insert(item.id).inserted { items.append(item) }
+        // An article listed without its text keeps the text it already has (`paragraphs(of:in:http:)`).
+        let texts = Dictionary(existing.compactMap { item in item.content.map { (item.id, $0) } }, uniquingKeysWith: { first, _ in first })
+        for var item in incoming + existing where seen.insert(item.id).inserted {
+            if item.content == nil { item.content = texts[item.id] }
+            items.append(item)
+        }
         return Array(newestFirst(items).prefix(maxArticlesPerFeed))
     }
 

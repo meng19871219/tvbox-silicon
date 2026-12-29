@@ -1,6 +1,9 @@
 import Foundation
 
 public enum SourceLists {
+    /// Row keys can include signed subscription addresses.
+    public static func accessibilityID(_ key: String) -> String { PluginChecksum.sha256(Data(key.utf8)) }
+
     /// Sources the home row, the home picker, and the More count may use.
     public static func browsable(_ sites: [Site], jarURL: URL?, userHidden: (Site) -> Bool) -> [Site] {
         SourceStrategy.arrange(sites) { !$0.hidden && $0.canBrowse(jarURL: jarURL) && !userHidden($0) }
@@ -46,9 +49,9 @@ public struct SourceGroup: Equatable, Sendable, Identifiable {
 }
 
 public enum SourceGroups {
-    /// `folders` are the viewer's own groups (#3670), and `folderKey` a source's key in them: a source in one leaves
-    /// Recommended, Drives & Servers, Telegram, its subscription's group or Pinned for it (#5187); taking it back
-    /// out returns it, pin and all.
+    /// `folders` are the viewer's own groups (#3670), and `folderKey` a source's key in them. A group is like a playlist:
+    /// a source in one shows there too, and stays where it was as well (Recommended, Drives & Servers, Telegram, its
+    /// subscription's group or Pinned). Owner, 12-20: a source vanishing from its subscription once grouped read as lost.
     public static func make(entries: [SubscriptionEntry], documents: [String: Subscription], builtIns: [Site], builtInOrigin: URL, mergedSites: [Site], pinOrder: [Site], userHidden: (Site) -> Bool, includeHidden: Bool, jarURL: URL?,
                             folders: [SourceFolder] = [], folderKey: (Site) -> String = { _ in "" }) -> [SourceGroup] {
         func isPinned(_ site: Site, fallback: URL) -> Bool {
@@ -65,13 +68,13 @@ public enum SourceGroups {
         }
         func filed(_ site: Site) -> Bool { !filing.isEmpty && filing[folderKey(site)] != nil }
         var groups: [SourceGroup] = []
-        let pinnedSites = pinOrder.filter { eligible($0) && !filed($0) }
+        let pinnedSites = pinOrder.filter { eligible($0) }
         if !pinnedSites.isEmpty { groups.append(SourceGroup(kind: .pinned, title: "Pinned Group", sites: pinnedSites)) }
-        let telegramSites = builtIns.filter { $0.isTelegram && eligible($0) && !isPinned($0, fallback: builtInOrigin) && !filed($0) }
+        let telegramSites = builtIns.filter { $0.isTelegram && eligible($0) && !isPinned($0, fallback: builtInOrigin) }
         // Drives and media servers stay built-in sources (searched, run in-process), but they are the viewer's own, not
         // sources included with Yingxia: they get their own group right after Recommended.
-        let builtInSites = builtIns.filter { !$0.isTelegram && !$0.isCloudFiles && eligible($0) && !isPinned($0, fallback: builtInOrigin) && !filed($0) }
-        let cloudFilesSites = builtIns.filter { $0.isCloudFiles && eligible($0) && !isPinned($0, fallback: builtInOrigin) && !filed($0) }
+        let builtInSites = builtIns.filter { !$0.isTelegram && !$0.isCloudFiles && eligible($0) && !isPinned($0, fallback: builtInOrigin) }
+        let cloudFilesSites = builtIns.filter { $0.isCloudFiles && eligible($0) && !isPinned($0, fallback: builtInOrigin) }
         if !builtInSites.isEmpty { groups.append(SourceGroup(kind: .builtIn, title: "Recommended", sites: builtInSites)) }
         if !cloudFilesSites.isEmpty { groups.append(SourceGroup(kind: .cloudFiles, title: "Drives & Servers", sites: cloudFilesSites)) }
         if !telegramSites.isEmpty { groups.append(SourceGroup(kind: .telegram, title: "Telegram", sites: telegramSites)) }
@@ -86,9 +89,16 @@ public enum SourceGroups {
                 if !own.isEmpty { groups.append(SourceGroup(kind: .folder(folder.id), title: folder.name, sites: own)) }
             }
         }
+        // Each subscription's sources, gathered in one pass: filtering every merged source again for each subscription took
+        // seconds with hundreds of subscriptions (#7868).
+        var byOrigin: [URL: [Site]] = [:]
+        for site in mergedSites where !site.isBuiltIn {
+            if let origin = site.provenance?.origin { byOrigin[origin, default: []].append(site) }
+        }
         for entry in entries where entry.enabled {
             guard let origin = documents[entry.address]?.origin else { continue }
-            let own = mergedSites.filter { !$0.isBuiltIn && $0.provenance?.origin == origin && !isPinned($0, fallback: origin) && eligible($0) && !filed($0) }
+            // A pinned source stays in its subscription too, as a filed one does (#10613): pinning moved it out, which read as lost.
+            let own = (byOrigin[origin] ?? []).filter { eligible($0) }
             let arranged = SourceStrategy.arrange(own, where: { _ in true })
             if !arranged.isEmpty { groups.append(SourceGroup(kind: .subscription(entry.address), title: entry.title, sites: arranged)) }
         }
@@ -108,9 +118,10 @@ public enum SourceGroups {
     /// built-in sources too, as it does the sources page and search (#4255). Sources it hasn't seen keep their places
     /// after the ones it has.
     public static func homeRow(pinned: [Site], builtIn: [Site], groups: [SourceGroup], arrange: (([Site]) -> [Site])? = nil) -> [Site] {
-        let placed = Set((pinned + builtIn).map(\.id))
+        // A source in one of the viewer's groups is in its own place too: the row takes it once, where it comes first.
+        var placed = Set((pinned + builtIn).map(\.id))
         let directory = groups.filter { $0.kind != .hidden }.flatMap(\.sites)
-        let row = pinned + builtIn + directory.filter { !placed.contains($0.id) }
+        let row = pinned + builtIn + directory.filter { placed.insert($0.id).inserted }
         return arrange?(row) ?? row
     }
 }
@@ -165,17 +176,39 @@ public enum SubscriptionFiling {
         return (builtIn, builtIn.sites)
     }
 
-    /// A subscription whose every source the viewer moved into their own groups: its card gives way to theirs, which is
-    /// the point of the groups (#3670). Its sources' menus still open it. Hiding every source in a group empties the
-    /// group, so a filed source waiting in Hidden stands its card down too, or the card came back (#6502).
+    /// A subscription whose every source the viewer filed into their own groups: with Hide Grouped Subscriptions on, its
+    /// card gives way to theirs (#3670, #9935). A filed source stays in its subscription's group too, so that group counts
+    /// only by a source in it that was never filed. Hiding every source in a group empties the group, so a filed source
+    /// waiting in Hidden stands its card down too, or the card came back (#6502). A source never filed, hidden or pinned,
+    /// is in no group of the viewer's and keeps the card: without it there was no way to edit the subscription (#8104).
     public static func away(entry: SubscriptionEntry, groups: [SourceGroup], document: Subscription?, folders: [SourceFolder], folderKey: (Site) -> String) -> Bool {
-        guard entry.enabled, !folders.isEmpty, !groups.contains(where: { $0.id == entry.address }), let document,
-              !document.sites.contains(where: \.isBuiltIn) else { return false }
+        guard let document else { return false }
+        return !awayAddresses(entries: [entry], groups: groups, documents: [entry.address: document], folders: folders, folderKey: folderKey).isEmpty
+    }
+
+    /// The addresses of the subscriptions `away` stands down, for all of them at once: asking `away` of each went through
+    /// every group again for every subscription, which took seconds on the Sources page with hundreds of them (#7868).
+    public static func awayAddresses(entries: [SubscriptionEntry], groups: [SourceGroup], documents: [String: Subscription],
+                                     folders: [SourceFolder], folderKey: (Site) -> String) -> Set<String> {
+        guard !folders.isEmpty else { return [] }
         let filed = Set(folders.flatMap(\.keys))
-        return groups.contains { group in
-            (group.folderID != nil || group.kind == .hidden) &&
-                group.sites.contains { $0.provenance?.origin == document.origin && filed.contains(folderKey($0)) }
+        // The subscriptions, by origin, with a filed source in one of the viewer's groups or in Hidden; and those with a
+        // source that was never filed, hidden, pinned or in their own group, whose card stays (#8104).
+        var origins = Set<URL>()
+        var unfiled = Set<URL>()
+        for group in groups {
+            let gathers = group.folderID != nil || group.kind == .hidden
+            for site in group.sites {
+                guard let origin = site.provenance?.origin else { continue }
+                if !filed.contains(folderKey(site)) { unfiled.insert(origin) }
+                else if gathers { origins.insert(origin) }
+            }
         }
+        return Set(entries.compactMap { entry in
+            guard entry.enabled, let document = documents[entry.address], !document.sites.contains(where: \.isBuiltIn),
+                  origins.contains(document.origin), !unfiled.contains(document.origin) else { return nil }
+            return entry.address
+        })
     }
 }
 
@@ -188,6 +221,16 @@ public enum SubscriptionOrder {
         next.remove(at: from)
         // After the removal a later target sits at `to - 1`, so inserting at `to` lands after it.
         next.insert(address, at: to)
+        return next
+    }
+
+    /// The displayed addresses after `address` goes to the front (or the back) of them, so a group far
+    /// down a long list reaches an end in one tap instead of a step at a time (#5008, #6648).
+    public static func moving(_ address: String, toFront: Bool, in displayed: [String]) -> [String] {
+        guard let from = displayed.firstIndex(of: address) else { return displayed }
+        var next = displayed
+        next.remove(at: from)
+        next.insert(address, at: toFront ? 0 : next.count)
         return next
     }
 

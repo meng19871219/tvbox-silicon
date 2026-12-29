@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import TVCore
 
 // Settings-style rows (FormLabel, SettingsRow, SettingsActionRow, …) lead with `SettingsIcon`, which draws the glossy,
 // colourful Kubai still that `KubaiSymbols.settings` (App/SettingsView.swift) names for the row's SF Symbol, and menu
@@ -13,17 +14,19 @@ private let root = URL(filePath: #filePath).deletingLastPathComponent().deleting
 
 /// The helpers that lead a row with `SettingsIcon(symbol:tint:)`.
 private let rowHelpers = ["FormLabel", "FormLink", "FormActionLabel", "SettingsRow", "SettingsLinkRow", "SettingsActionRow",
-                          "SettingsWebRow", "SettingsIcon", "SourceVariableRowLabel", "BackupActionLabel", "AddSheetRow"]
+                          "SettingsWebRow", "SettingsIcon", "SourceVariableRowLabel", "BackupActionLabel", "AddSheetRow",
+                          "PlayerPanelRow", "PlayerPanelTile", "panelRow"]
 /// Row symbols that stay SF on purpose: the Show All / Show Less disclosure on Account's contributed code is a control.
 private let rowKeepsSF: Set<String> = ["chevron.down", "chevron.up"]
 /// Symbols that rows get from a switch rather than a literal at the call: (file, the declaration that starts the switch).
 private let symbolSwitches = [
     ("App/CloudDriveView.swift", "var symbol: String {"),            // Cloud drive rows
     ("App/HomeView.swift", "var symbol: String {"),                  // Settings › Watch Now sections
-    ("App/AccountView.swift", "private func statusSymbol("),         // Account › feedback status rows
+    ("App/AccountView.swift", "static func statusSymbol("),         // Account › feedback status rows
     ("App/PlaybackTagStyleView.swift", "static func symbol(_ kind:"), // Player info tag rows
     ("App/ColorThemes.swift", "var symbol: String {"),               // Custom colour theme rows
     ("App/BackupViews.swift", "static func symbol(_ part: BackupPart)"), // Copy from iPhone or iPad's parts to send
+    ("App/MusicLibraryGroup.swift", "var symbol: String {"),        // Music › My Library chips and tiles
 ]
 
 private func source(_ path: String) throws -> String {
@@ -182,7 +185,7 @@ private func blocks(_ opener: String, in text: String) -> [(offset: Int, body: S
                 "MenuIcon.kubai names m-\(name), which is missing from App/Assets.xcassets/KubaiMenu")
     }
     var count = 0
-    let call = try NSRegularExpression(pattern: #"(menuIcon:\s*|MenuIcon\.(?:image|uiImage)\(\s*)"#)
+    let call = try NSRegularExpression(pattern: #"(menuIcon:\s*|MenuIcon\.(?:image|uiImage|pageImage)\(\s*)"#)
     for (path, text) in try appSources() where path != "App/MenuIcons.swift" {
         let ns = text as NSString
         for match in call.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
@@ -198,6 +201,17 @@ private func blocks(_ opener: String, in text: String) -> [(offset: Int, body: S
     #expect(count > 150, "the menu scan found too few menu icons (\(count)): did `menuIcon:` get renamed?")
 }
 
+/// The picker's source types name their symbols in a property, which the scan of `menuIcon:` literals can't see.
+@Test func everySourceTypeInTheMenuHasAKubaiLineIcon() throws {
+    let table = try menuTable()
+    let text = try #require(try appSources().first { $0.0 == "App/SitesView.swift" }?.1)
+    let kinds = try #require(blocks(#"extension RecommendationSourceKind \{"#, in: text).first?.body)
+    let symbols = try #require(blocks(#"var symbol: String \{"#, in: String(kinds)).first?.body)
+    let names = matches(#"case \.\w+: "([^"]+)""#, in: String(symbols)).map { $0[1] }
+    #expect(names.count == RecommendationSourceKind.allCases.count)
+    for name in names { #expect(table[name] != nil, "source type icon \(name) has no Kubai line icon") }
+}
+
 @Test func menusDrawKubaiLineIconsNotSFSymbols() throws {
     // A menu item written `Label(title, systemImage:)` skips MenuIcon and stays an SF Symbol; write `menuIcon:`.
     for (path, text) in try appSources() {
@@ -207,5 +221,47 @@ private func blocks(_ opener: String, in text: String) -> [(offset: Int, body: S
                 Issue.record("\(path):\(line): a menu draws \"\(m[1])\" with systemImage:; use menuIcon: (and add the symbol to MenuIcon.kubai)")
             }
         }
+    }
+}
+
+@Test func sourcesOverviewRowsLeadWithKubaiArtwork() throws {
+    // The Sources overview's tiles and rows (App/SourcesLibraryView.swift) draw a Kubai still through GlyphTile: every
+    // page's `SourcesPage.icon`, and the literal artwork of All Sources. A name missing from the catalog draws nothing.
+    let text = try source("App/SourcesLibraryView.swift")
+    let start = try #require(text.range(of: "enum SourcesPage: String"))
+    let iconStart = try #require(text.range(of: "    var icon: String {", range: start.upperBound..<text.endIndex))
+    let iconEnd = try #require(text.range(of: "\n    }\n", range: iconStart.upperBound..<text.endIndex))
+    let icons = matches(#"case \.(\w+): "([^"]+)""#, in: String(text[iconStart.upperBound..<iconEnd.lowerBound]))
+    let casesLine = try #require(matches(#"enum SourcesPage: String[^\n]*\n\s*case ([^\n]+)"#, in: text).first)
+    let cases = casesLine[1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+    #expect(Set(icons.map { $0[1] }) == Set(cases), "every Sources page needs a Kubai icon")
+    let literals = matches(#"(?:LibraryTile|OverviewRow)\(symbol: "([^"]+)""#, in: text).map { $0[1] }
+    #expect(!literals.isEmpty, "the scan found no overview tiles: did LibraryTile get renamed?")
+    // Every other tile or row names a page's icon.
+    #expect(matches(#"(?:LibraryTile|OverviewRow)\(symbol: (?!"|page\.icon|SourcesPage\.\w+\.icon)"#, in: text).isEmpty,
+            "an overview tile's icon must be Kubai artwork")
+    let catalog = root.appending(path: "App/Assets.xcassets/Kubai")
+    for artwork in Set(icons.map { $0[2] } + literals) {
+        #expect(artwork.hasPrefix("k-"), "\(artwork) is not Kubai artwork")
+        let png = catalog.appending(path: "\(artwork).imageset/\(artwork).png")
+        #expect(FileManager.default.fileExists(atPath: png.path), "\(artwork) is missing from the asset catalog")
+    }
+}
+
+@Test func kubaiGlyphOnlyPlaysMotionThatExists() throws {
+    // Most Kubai stills have no `<name>-motion` strip (49 of 294 imagesets do): KubaiGlyph swapping to a
+    // missing strip drew nothing while its row was hovered, pressed or focused (#7945), so play() must
+    // check the asset exists first. The view can't run in a unit test, so this reads its source.
+    let text = try source("App/SourcesLibraryView.swift")
+    #expect(text.contains("guard !reduceMotion, !playing, hasMotion else { return }"),
+            "KubaiGlyph.play() must not swap to a motion strip without checking it exists")
+    #expect(text.contains("UIImage(named: name + \"-motion\") != nil"))
+    #expect(text.contains("NSImage(named: name + \"-motion\") != nil"))
+    // The report's three icons indeed have no motion strip, which is why they vanished on hover.
+    let catalog = root.appending(path: "App/Assets.xcassets/Kubai")
+    for artwork in ["k-circle-check-green", "k-key-round-orange", "k-toggle-green"] {
+        #expect(FileManager.default.fileExists(atPath: catalog.appending(path: "\(artwork).imageset").path))
+        #expect(!FileManager.default.fileExists(atPath: catalog.appending(path: "\(artwork)-motion.imageset").path),
+                "\(artwork) gained a motion strip: update this test's examples")
     }
 }

@@ -104,6 +104,10 @@ private func resolver(_ providers: [any MusicStreamProvider], health: MusicHealt
     #expect(MusicMatching.tags(in: "Live Forever").isEmpty)
     #expect(MusicMatching.tags(in: "Love Story (Taylor’s Version)") == [.rerecorded])
     #expect(MusicMatching.tags(in: "七里香 (女声版)") == [.cover])
+    // #7093: the original says 原唱 alone; a cover says whose song it is.
+    #expect(MusicMatching.tags(in: "七里香 (原唱)").isEmpty && MusicMatching.tags(in: "七里香（原唱版）").isEmpty)
+    #expect(MusicMatching.tags(in: "七里香（原唱：周杰伦）") == [.cover])
+    #expect(MusicMatching.tags(inQuery: "七里香 原唱").isEmpty && MusicMatching.tags(inQuery: "七里香 翻唱") == [.cover])
     #expect(MusicMatching.tags(in: "江南 - DJ版") == [.remix])
     #expect(MusicMatching.tags(in: "晴天（伴奏）") == [.instrumental])
     #expect(MusicMatching.tags(in: "Adjustment (Remastered 2015)").isEmpty)
@@ -464,6 +468,7 @@ private struct SourcesProvider: MusicStreamAlternatives {
         return stream("/flac/16/44100/205.42")
     }
     let selection = try await resolver([vkeys, gd]).select(track, preference: .losslessPreferred)
+    #expect(selection.preference == .losslessPreferred)
     #expect(selection.candidate.provider == .gdstudio && !selection.degraded)
     // A different, longer version is refused rather than played in its place.
     let live = FakeProvider(id: .gdstudio, platforms: [.netease]) { _ in stream("/flac/16/44100/260") }
@@ -533,6 +538,43 @@ private struct SourcesProvider: MusicStreamAlternatives {
     await #expect(throws: MusicProviderError.noResource) { try await nothing.select(track, preference: .losslessPreferred) }
 }
 
+@Test func anExtensionSongItsSourceCannotPlayIsFoundByName() async throws {
+    // #9543: many extensions list only a title and an artist, so nothing matched and the song was skipped.
+    let track = MusicTrack(platform: .ext, songID: "four:1", title: "倒强", artists: ["五月天"])
+    #expect(track.matchesOnlyByName && !qqTrack("倒强", ["五月天"], duration: nil).matchesOnlyByName)
+    let searches = SearchCount()
+    let netease = FakeCatalog(platform: .netease) { _ in
+        searches.add()
+        return [neteaseTrack("倒强 (Live)", ["五月天"], duration: 300, id: "9"), neteaseTrack("倒强", ["别人"], duration: 271, id: "8"),
+                neteaseTrack("倒强", ["五月天"], duration: 271, id: "386175")]
+    }
+    let gd = FakeProvider(id: .gdstudio, platforms: [.netease]) { id in
+        #expect(id == "386175")
+        return stream("/flac/16/44100/271")
+    }
+    func resolver(_ own: FakeProvider, _ catalog: FakeCatalog) -> MusicResolver {
+        MusicResolver(routes: .test, providers: [own, gd], prober: MusicProber(transport: audioTransport(), inspector: nil),
+                      health: MusicHealth(file: nil), companions: MusicCompanionFinder(catalogs: [catalog]), lookupDelay: 0)
+    }
+    // Its own source plays it: nothing is searched for, however early the lookup starts.
+    let working = FakeProvider(id: .extension, platforms: [.ext]) { _ in
+        try await Task.sleep(for: .milliseconds(300))
+        return stream("/flac/16/44100/200")
+    }
+    let own = try await resolver(working, netease).select(track, preference: .losslessPreferred, hedgeSlowLX: true)
+    #expect(own.candidate.platform == .ext && searches.count == 0)
+
+    let broken = FakeProvider(id: .extension, platforms: [.ext]) { _ in throw MusicProviderError.noResource }
+    let found = try await resolver(broken, netease).select(track, preference: .losslessPreferred)
+    #expect(found.candidate.provider == .gdstudio && found.track.id == track.id && found.track.duration == 271)
+    #expect(found.attempts.map(\.candidate.provider) == [.extension, .gdstudio] && searches.count == 1)
+    // Only another version, or another singer's: its own failure stands. A cover or lyrics are never guessed.
+    let others = FakeCatalog(platform: .netease) { _ in [neteaseTrack("倒强 (Live)", ["五月天"], duration: 300, id: "9")] }
+    await #expect(throws: MusicProviderError.noResource) { try await resolver(broken, others).select(track, preference: .losslessPreferred) }
+    #expect(await MusicCompanionFinder(catalogs: [netease]).find(track) == nil)
+    #expect(searches.count == 1)
+}
+
 @Test func anExtensionSongFindsItsLyricsThroughACatalog() async throws {
     // #1058: a music extension's song lists only its .ext id, so no lyrics catalog was ever asked.
     let track = MusicTrack(platform: .ext, songID: "listenify:42", title: "无悔当下", artists: ["梦涵"], duration: 233)
@@ -568,16 +610,118 @@ private struct SourcesProvider: MusicStreamAlternatives {
     }
     let loader = MusicLyricsLoader(sources: [Lyrics()], companions: MusicCompanionFinder(catalogs: [catalog]))
     let song = MusicTrack(platform: .spider, songID: "test", title: "两难", artists: ["加木"])
-    let timed = song.forLyrics(playbackDuration: 169)
+    let timed = song.forCatalogMatch(playbackDuration: 169)
     #expect(await loader.catalogLyrics(for: song, playing: .spider) == nil)
-    #expect(neteaseTrack("两难", ["加木"], duration: nil).forLyrics(playbackDuration: 169).duration == nil)
+    #expect(neteaseTrack("两难", ["加木"], duration: nil).forCatalogMatch(playbackDuration: 169).duration == nil)
     #expect(await loader.catalogLyrics(for: timed, playing: .spider)?.lines.first?.text == "studio")
-    #expect(await loader.catalogLyrics(for: song.forLyrics(playbackDuration: 199), playing: .spider) == nil)
+    #expect(await loader.catalogLyrics(for: song.forCatalogMatch(playbackDuration: 199), playing: .spider) == nil)
     #expect(song.duration == nil)
-    #expect(timed.forLyrics(playbackDuration: 199).duration == 169)
+    #expect(timed.forCatalogMatch(playbackDuration: 199).duration == 169)
     for invalid in [0.0, -1, .nan, .infinity] {
-        #expect(song.forLyrics(playbackDuration: invalid).duration == nil)
+        #expect(song.forCatalogMatch(playbackDuration: invalid).duration == nil)
     }
+}
+
+@Test func spiderSongNamesAndRemarksGiveTitleArtistAndLength() {
+    // #8429: a spider song named "title - artist" whose remarks hold only the length read its artist as
+    // "3:45", which no catalog could match, so it never got lyrics. The name splits, the remark is the length.
+    #expect(MusicSpiderItems.artists("3:45") == [] && MusicSpiderItems.duration("3:45") == 225)
+    let named = MusicSpiderItems.split("晴天 - 周杰伦", credited: MusicSpiderItems.artists("3:45"))
+    #expect(named.title == "晴天" && named.artists == ["周杰伦"])
+    // Reversed, when the credited artist says so; a quality remark is not an artist either.
+    #expect(MusicSpiderItems.artists("无损") == [])
+    let reversed = MusicSpiderItems.split("周杰伦 - 晴天", credited: ["周杰伦"])
+    #expect(reversed.title == "晴天" && reversed.artists == ["周杰伦"])
+    // A version suffix stays in the title, and the credited artist stands.
+    let live = MusicSpiderItems.split("晴天 - Live", credited: MusicSpiderItems.artists("周杰伦 · 网易云"))
+    #expect(live.title == "晴天 - Live" && live.artists == ["周杰伦"])
+    // A playlist episode whose title itself holds a dash still names its artist.
+    let episode = MusicSpiderItems.split("Love - Story - Taylor Swift", credited: [])
+    #expect(episode.title == "Love - Story" && episode.artists == ["Taylor Swift"])
+    let remaster = MusicSpiderItems.split("Song - Remastered 2011", credited: ["X"])
+    #expect(remaster.title == "Song - Remastered 2011" && remaster.artists == ["X"])
+    let dj = MusicSpiderItems.split("歌名 - DJ阿卓", credited: [])
+    #expect(dj.title == "歌名" && dj.artists == ["DJ阿卓"])
+    #expect(MusicSpiderItems.split("歌名 - DJ版", credited: []).title == "歌名 - DJ版")
+    #expect(MusicSpiderItems.artists("911") == ["911"])
+    #expect(MusicSpiderItems.artists("FLAC") == [] && MusicSpiderItems.duration("1:02:03") == 3723)
+}
+
+@Test func spiderCoverNeedsTheMatchingRecordingLength() async {
+    let art = URL(string: "https://example.org/cover.jpg")!
+    let catalog = FakeCatalog(platform: .netease) { _ in
+        [MusicTrack(platform: .netease, songID: "1", title: "Night", artists: ["A"], duration: 180, artwork: art)]
+    }
+    let finder = MusicCompanionFinder(catalogs: [catalog])
+    let song = MusicTrack(platform: .spider, songID: "2", title: "Night", artists: ["A"])
+    #expect(await finder.find(song) == nil)
+    #expect(await finder.find(song.forCatalogMatch(playbackDuration: 181))?.artwork == art)
+    #expect(await finder.find(song.forCatalogMatch(playbackDuration: 215)) == nil)
+}
+
+@Test func extensionLyricsUsePlaybackDurationWithoutRelaxingRecordingMatching() async {
+    // #8358, #8048: a Python/musicdl extension song often lists no length or album, so the catalog
+    // match that finds its lyrics waited on a manual pick. The stream length identifies it, as for a
+    // spider song, and the recording match itself is not relaxed.
+    struct Lyrics: MusicLyricsSource {
+        let platform = MusicPlatform.netease
+        func lyrics(songID: String) async throws -> MusicLyrics? {
+            MusicLyrics.parse("[00:01.00]\(songID)", platform: .netease)
+        }
+    }
+    let catalog = FakeCatalog(platform: .netease) { _ in
+        [neteaseTrack("两难 (Live)", ["加木"], duration: 169, id: "live"),
+         neteaseTrack("两 难", ["加木"], duration: 170, id: "studio")]
+    }
+    let loader = MusicLyricsLoader(sources: [Lyrics()], companions: MusicCompanionFinder(catalogs: [catalog]))
+    let song = MusicTrack(platform: .ext, songID: "py:1", title: "两难", artists: ["加木"])
+    #expect(song.needsCatalogMatch)
+    #expect(await loader.catalogLyrics(for: song, playing: .ext) == nil)
+    #expect(await loader.catalogLyrics(for: song.forCatalogMatch(playbackDuration: 169), playing: .ext)?.lines.first?.text == "studio")
+    #expect(await loader.catalogLyrics(for: song.forCatalogMatch(playbackDuration: 199), playing: .ext) == nil)
+    #expect(song.duration == nil)
+    for invalid in [0.0, -1, .nan, .infinity] {
+        #expect(song.forCatalogMatch(playbackDuration: invalid).duration == nil)
+    }
+}
+
+@Test func extensionCoverMatchKeepsTheExtensionIDAndOnlyFillsCoverLengthAndAlbum() async throws {
+    // #8358: the cover comes from the catalog match, but the catalog IDs must not be written back:
+    // they would rank ahead of the extension's own channel and take over its playback.
+    let art = URL(string: "https://example.org/cover.jpg")!
+    let catalog = FakeCatalog(platform: .netease) { _ in
+        [MusicTrack(platform: .netease, songID: "1", title: "Night", artists: ["A"], album: "Catalog Album", duration: 180, artwork: art)]
+    }
+    let finder = MusicCompanionFinder(catalogs: [catalog])
+    let song = MusicTrack(platform: .ext, songID: "py:2", title: "Night", artists: ["A"])
+    #expect(await finder.find(song) == nil)
+    let bare = song.forCatalogMatch(playbackDuration: 181)
+    let wider = try #require(await finder.find(bare))
+    #expect(wider.ids[.netease] == "1")
+    let filled = bare.widenedByCatalogMatch(wider)
+    #expect(filled.id == song.id)
+    #expect(filled.ids == [.ext: "py:2"])
+    #expect(filled.artwork == art && filled.album == "Catalog Album" && filled.duration == 181)
+    // What the extension already listed is not overwritten.
+    let own = URL(string: "https://example.org/own.jpg")!
+    let listed = MusicTrack(platform: .ext, songID: "py:3", title: "Night", artists: ["A"], album: "Own Album", duration: 179, artwork: own)
+    let kept = listed.widenedByCatalogMatch(wider)
+    #expect(kept.artwork == own && kept.album == "Own Album" && kept.duration == 179 && kept.ids == [.ext: "py:3"])
+    // A spider song still takes the fuller copy, catalogs and all.
+    let spider = MusicTrack(platform: .spider, songID: "2", title: "Night", artists: ["A"])
+    #expect(spider.widenedByCatalogMatch(wider).ids[.netease] == "1")
+    #expect(!neteaseTrack("Night", ["A"], duration: 180).needsCatalogMatch)
+}
+
+/// A script can still be waiting on its own callback when the resolver times it out (#7953).
+@Test func musicTimeoutDoesNotWaitForAnUncooperativeSource() async {
+    let reply = Task { try await Task.sleep(for: .seconds(4)) }
+    defer { reply.cancel() }
+    let start = ContinuousClock.now
+    await #expect(throws: MusicProviderError.timeout) {
+        try await MusicHTTP.withTimeout(0.1) { try await reply.value }
+    }
+    #expect(ContinuousClock.now - start < .seconds(3))
 }
 
 @Test func theBudgetBoundsSlowChannels() async throws {
@@ -1416,6 +1560,36 @@ private final class PlaylistOrigin: @unchecked Sendable {
     #expect(result.completeness == .complete)
 }
 
+@Test func probeTakesAnHLSMediaPlaylistWithoutNamingItsCodec() async throws {
+    // The same song as a media playlist alone, as a music extension returns it: no variants to name the
+    // codec and no tracks before it plays, so it was turned away as an unsupported format although the
+    // player plays it. The playlist's own EXTINF lengths give the duration; the codec stays unknown
+    // rather than guessed AAC from the .ts segment names.
+    let media = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+        + (0..<5).map { "#EXTINF:6.0,\nsegment\($0).ts\n" }.joined() + "#EXT-X-ENDLIST\n"
+    let origin = try await PlaylistOrigin.start(["/media.m3u8": media])
+    let song = ResolvedMusicStream(url: origin.url.appending(path: "media.m3u8"))
+    let result = try await MusicProber(transport: URLSessionMusicTransport()).probe(song, expected: 30)
+    #expect(result.format.codec == .unknown && !result.format.isLossless)
+    #expect(result.evidence.contains(.playlist))
+    #expect(abs((result.duration ?? 0) - 30) < 0.5)
+    #expect(result.completeness == .complete)
+}
+
+@Test func mediaPlaylistSniffingNeedsAnEndedListForItsDuration() {
+    let ended = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n#EXTINF:4.5,\nb.ts\n#EXT-X-ENDLIST\n"
+    let sniffed = MusicProber.sniff(Data(ended.utf8), totalLength: nil)
+    #expect(sniffed?.format.codec == .unknown && sniffed?.evidence == [.playlist])
+    #expect(abs((sniffed?.duration ?? 0) - 10.5) < 0.001)
+    // Without the end of the list the EXTINF sum is a window, not the song: the length stays unknown.
+    let live = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n"
+    #expect(MusicProber.sniff(Data(live.utf8), totalLength: nil)?.duration == nil)
+    // A multivariant playlist is the decoder's, whose variants name the codec; anything else is no playlist.
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=139585,CODECS=\"mp4a.40.2\"\nmedia.m3u8\n"
+    #expect(MusicProber.sniff(Data(master.utf8), totalLength: nil) == nil)
+    #expect(MusicProber.sniff(Data("<html>".utf8), totalLength: nil) == nil)
+}
+
 @Test func formatIDsNameTheirCodecs() {
     #expect(AVFoundationMusicInspector.codec(kAudioFormatMPEG4AAC_HE) == .aac)
     #expect(AVFoundationMusicInspector.codec(kAudioFormatFLAC) == .flac)
@@ -1423,6 +1597,31 @@ private final class PlaylistOrigin: @unchecked Sendable {
 }
 
 // MARK: - Play order: top-down with a head start (owner 12-16)
+
+/// #7946: the lower source answers before the higher source has a catalog ID. Both the match
+/// and resolution must fit within the same grace period.
+@Test(arguments: [true, false])
+func customMusicOrderWaitsForThePreferredCatalogMatch(withinGrace: Bool) async throws {
+    let track = qqTrack("Song", ["Artist"], duration: 200)
+    let secondAnswered = AsyncStream<Void>.makeStream()
+    let catalog = FakeCatalog(platform: .netease) { _ in
+        var signal = secondAnswered.stream.makeAsyncIterator()
+        _ = await signal.next()
+        try await Task.sleep(for: .seconds(withinGrace ? 0.2 : MusicResolver.grace + 1.5))
+        return [neteaseTrack("Song", ["Artist"], duration: 200)]
+    }
+    let first = FakeProvider(id: .gdstudio, platforms: [.netease]) { _ in stream("/flac/16/44100/200") }
+    let second = FakeProvider(id: .vkeys, platforms: [.qq]) { _ in
+        secondAnswered.continuation.finish()
+        return stream("/flac/24/96000/200")
+    }
+    let routes = MusicRoutes(order: [.init(.qq, .vkeys), .init(.netease, .gdstudio)], primaries: 0).arranged([.gdstudio, .vkeys])
+    let resolver = MusicResolver(routes: routes, providers: [second, first], prober: MusicProber(transport: audioTransport(), inspector: nil),
+                                 health: MusicHealth(file: nil), companions: MusicCompanionFinder(catalogs: [catalog]))
+    let choice = try await resolver.select(track, preference: .losslessPreferred, hedgeSlowLX: true)
+    #expect(choice.attempts.map(\.candidate.provider) == (withinGrace ? [.vkeys, .gdstudio] : [.vkeys]))
+    #expect(choice.candidate.provider == (withinGrace ? .gdstudio : .vkeys))
+}
 
 /// A source lower in the play order answering first doesn't win while a higher one, still asking, answers within the
 /// grace: the play order decides, not speed.

@@ -23,6 +23,8 @@ import TVCore
     private(set) var backup: BackupDocument?
     /// The sign-ins that came with it, opened with this screen's key (`SignInTransfer`), until Merge or Replace saves them.
     private(set) var signIns: [TransferSignIn] = []
+    /// The sending device's copies of what this one would download again.
+    private(set) var copies = TransferCopies()
     /// Sign-ins came but didn't open (a changed byte, or a code from before Start Again).
     private(set) var signInsUnreadable = false
     /// What became of the last address received.
@@ -66,6 +68,9 @@ import TVCore
         case .backup:
             LANDropServer(code: code, onBackup: { [weak self] backup, sealed in Task { @MainActor in self?.receive(backup, sealed: sealed, id: id) } },
                           onStop: onStop)
+        case .songsFile:
+            // Import Playlist drops files with its own session (MusicFileDropSession); this screen never does.
+            preconditionFailure("Add from Another Device doesn't drop files")
         }
         self.server = server
         Task {
@@ -110,8 +115,9 @@ import TVCore
         guard id == serverID, server != nil else { return }
         if let sealed {
             if let key = transferKey, let link = address.flatMap({ BackupTransferLink(page: $0, key: key) }),
-               let opened = try? SignInTransfer.open(sealed, key: key, link: link) {
-                signIns = opened
+               let opened = try? SignInTransfer.openAll(sealed, key: key, link: link) {
+                signIns = opened.signIns
+                copies = opened.copies
             } else {
                 signInsUnreadable = true
                 Diagnostics.shared.record(.warning, "lan-drop", "sign-ins with the backup didn't open")
@@ -175,7 +181,7 @@ import TVCore
         case .starting: L10n.text("Starting…")
         case .listening:
             L10n.text("Stops at %@, or when you leave this page. Nothing listens in the background.",
-                      (deadline ?? .now).formatted(date: .omitted, time: .shortened))
+                      (deadline ?? .now).formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: L10n.locale)))
         case .stopped(let reason): reason
         }
     }
@@ -273,7 +279,7 @@ struct BackupReceiveView: View {
     var body: some View {
         Group {
             if let backup = session.backup {
-                RestoreBackupView(source: .file(backup), signIns: session.signIns, signInsUnreadable: session.signInsUnreadable)
+                RestoreBackupView(source: .file(backup), signIns: session.signIns, copies: session.copies, signInsUnreadable: session.signInsUnreadable)
             } else { page }
         }
         .task { session.start() }
@@ -333,7 +339,7 @@ struct BackupReceiveView: View {
 }
 
 /// The page's address as a QR code, on white so a phone's camera reads it in a dark room.
-private struct LANQRCode: View {
+struct LANQRCode: View {
     let address: URL?
     let side: CGFloat
     var body: some View {
@@ -399,7 +405,7 @@ private struct LANReceivedSection: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .prominentButton()
                 .keyboardShortcut(.defaultAction)
             }
             .disabled(session.adding)
@@ -415,3 +421,73 @@ private struct LANReceivedSection: View {
         if !received.guide.isEmpty { LANFieldText(title: L10n.text("Program Guide"), value: received.guide) }
     }
 }
+
+#if os(tvOS)
+struct PhonePanelButton: View {
+    let client: CatalogClient
+    let videoID: String
+    @Environment(Store.self) private var store
+    @Environment(\.scenePhase) private var scene
+    @State private var showing = false
+    @State private var address: URL?
+    @State private var error: String?
+
+    var body: some View {
+        Button {
+            address = nil
+            error = nil
+            showing = true
+        } label: {
+            Label(L10n.text("Open Config Center"), systemImage: "qrcode")
+        }
+        .controlButton(prominent: true)
+        .accessibilityIdentifier("detail.configCenter")
+        // Over the whole screen: on Apple TV a sheet from a pushed page never settles.
+        .fullScreenCover(isPresented: $showing) {
+            VStack(spacing: 36) {
+                Text(L10n.text("Source Config Center")).font(.title)
+                if let error {
+                    Text(error)
+                } else if let address {
+                    LANQRCode(address: address, side: 400)
+                    Text(L10n.text("Scan on the same trusted network. Enable sites and save on your phone, then choose Done to refresh. The code expires in 10 minutes."))
+                        .multilineTextAlignment(.center).frame(maxWidth: 1100)
+                } else {
+                    ProgressView()
+                }
+                Button(L10n.text("Done")) { showing = false }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background { Backdrop() }
+            .onChange(of: scene) { _, phase in if phase != .active { showing = false } }
+            .task { await share() }
+        }
+    }
+
+    private func share() async {
+        guard let host = LANDrop.networkAddress() else {
+            error = L10n.text("Connect this device to Wi-Fi or Ethernet first.")
+            return
+        }
+        let id = UUID()
+        var opened: URL?
+        do {
+            // Details can outlive the port the worker had before the app was suspended.
+            let fresh = try await client.detail(videoID)
+            guard let page = CatPawOpen.configCenter(of: fresh, site: client.site) else { throw URLError(.badURL) }
+            try Task.checkCancellation()
+            address = try await EmbeddedNodeHost.shared.openPanel(client: client, page: page, host: host, id: id)
+            opened = page
+            try await Task.sleep(for: .seconds(LANDrop.lifetime))
+            showing = false
+        } catch {
+            if !Task.isCancelled { self.error = L10n.text("Couldn't start: %@", error.localizedDescription) }
+        }
+        // Dismissing the sheet cancels its task. Finish closing and reloading outside that cancellation.
+        Task { [opened] in
+            await EmbeddedNodeHost.shared.closePanel(id: id)
+            if let opened { await store.refreshBundle(of: client.site, page: opened, origin: client.origin) }
+        }
+    }
+}
+#endif

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { Readable } from 'node:stream';
 import { createRequire } from 'node:module';
 import zlib from 'node:zlib';
 import readline from 'node:readline';
@@ -109,6 +110,14 @@ function syncFetch(request) {
     if (!message) throw new Error('The fetch worker returned no response');
     return message.message;
 }
+
+/** The `crypto` global sources expect: Node's hashes and random bytes with the browser's. Mirrored in prelude.js. */
+const scriptCrypto = {
+    subtle: crypto.webcrypto.subtle,
+    createHash: name => crypto.createHash(name), createHmac: (name, key) => crypto.createHmac(name, key),
+    randomBytes: count => crypto.randomBytes(count), randomUUID: () => crypto.randomUUID(),
+    getRandomValues: array => crypto.webcrypto.getRandomValues(array)
+};
 
 /** Native AES/hash/HMAC, as ScriptCrypto.swift on QuickJS. Binary fields are base64. */
 function nativeCrypto(request) {
@@ -315,7 +324,7 @@ const globals = {
     console: { log, info: log, warn: log, error: log, debug: log }, print: log, log,
     req: request, _http: request, fetch: request,
     http: (url, options = {}) => options.async === false ? request(url, options) : Promise.resolve(request(url, options)),
-    local, ENV, URL, URLSearchParams, TextEncoder, TextDecoder, Buffer, crypto: crypto.webcrypto,
+    local, ENV, URL, URLSearchParams, TextEncoder, TextDecoder, Buffer, crypto: scriptCrypto,
     setTimeout, clearTimeout, setInterval, clearInterval,
     joinUrl: (parent, child) => new URL(child, parent).href,
     base64Encode: text => Buffer.from(String(text)).toString('base64'),
@@ -330,6 +339,16 @@ const globals = {
     s2t: text => text, t2s: text => text
 };
 const context = vm.createContext(globals);
+// Node's encoder returns a host-realm view. Keep the script's Uint8Array
+// identity so byte-oriented code doesn't fall back to encoding String(bytes).
+vm.runInContext(`
+    globalThis.TextEncoder = class TextEncoder extends globalThis.TextEncoder {
+        encode(input = '') {
+            const bytes = super.encode(input);
+            return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        }
+    };
+`, context);
 // Scripts assign the undeclared global `__JS_SPIDER__`, which strict module code allows only once it exists.
 vm.runInContext('globalThis.global = globalThis; globalThis.window = globalThis; globalThis.self = globalThis; globalThis.__JS_SPIDER__ = undefined;', context);
 const modules = new Map();
@@ -600,6 +619,15 @@ async function startCatPaw() {
     process.on('uncaughtException', error => log('CATPAW_UNCAUGHT', thrownText(error)));
     await new Promise(resolve => messages.listen(0, '127.0.0.1', resolve));
     globalThis.catDartServerPort = () => messages.address()?.port || 0;
+    // Readable.from() defaults to objectMode: true; clamp byte-sized highWaterMark values so slow
+    // readers cannot cause bundles to buffer gigabytes of off-heap ArrayBuffers.
+    const originalReadableFrom = Readable.from;
+    Readable.from = function (iterable, options) {
+        if (options && options.objectMode !== false && typeof options.highWaterMark === 'number' && options.highWaterMark >= 1024) {
+            options = { ...options, highWaterMark: 16 };
+        }
+        return originalReadableFrom.call(this, iterable, options);
+    };
     globalThis.catServerFactory = handler => {
         catServer = http.createServer((req, res) => {
             // Anything but the host's own calls is the player reading the bundle's media proxy.
@@ -616,10 +644,16 @@ async function startCatPaw() {
     const require = createRequire(input.script);
     // The bundle's settings sit beside it (index.js -> index.config.js); without them it starts with none.
     let config = {};
-    const configResponse = request(new URL(input.api.replace(/\.js(?=$|[?#])/, '.config.js')).href);
-    if (configResponse.code >= 200 && configResponse.code < 300 && configResponse.content) {
-        const file = path.join(cache, 'index.config.js');
-        fs.writeFileSync(file, configResponse.content);
+    // The app downloads them as it does the bundle (PluginDownloads.settings); without its copy they are asked for here.
+    let file = input.settings;
+    if (!file) {
+        const response = request(new URL(input.api.replace(/\.js(?=$|[?#])/, '.config.js')).href);
+        if (response.code >= 200 && response.code < 300 && response.content) {
+            file = path.join(cache, 'index.config.js');
+            fs.writeFileSync(file, response.content);
+        }
+    }
+    if (file) {
         try { const module = require(file); config = module?.default ?? module ?? {}; } catch (error) { log('CATPAW_CONFIG', error.message); }
     }
     const bundle = require(input.script);

@@ -113,6 +113,16 @@ import TVCore
         }
     }
 
+    /// Earlier releases' notes, newest first, for What's New in Earlier Versions in Settings (#8200). From the same
+    /// feed as What's New, so the bundled copy covers it offline; the App Store shows its own notes.
+    var history: [ReleaseFeed.Release] {
+        switch Self.channel {
+        case .direct: feed.history(before: current)
+        case .testFlight: feed.testFlightHistory(before: build)
+        case .none: []
+        }
+    }
+
     /// Once per launch: queue What's New after an update, then look for a newer release.
     /// `returning` says whether someone used the app before this build recorded versions.
     func launched(returning: Bool) async {
@@ -537,6 +547,59 @@ struct ReleaseNotesView: View {
     }
 }
 
+// MARK: Earlier versions
+
+/// What's New in Earlier Versions, pushed from Settings (#8200): one group per release, newest first, each feature as
+/// its icon tile, title and description, as What's New lists them. `Updates.history` caps the releases.
+struct ReleaseHistoryView: View {
+    let releases: [ReleaseFeed.Release]
+
+    var body: some View {
+        #if os(tvOS)
+        SettingsPage(title: L10n.text("What's New in Earlier Versions"), symbol: "clock.arrow.circlepath") { groups }
+        #else
+        SettingsPage(title: L10n.text("What's New in Earlier Versions"), glassCards: true) { groups }
+        #endif
+    }
+
+    @ViewBuilder private var groups: some View {
+        ForEach(releases) { release in
+            SettingsGroup(title: L10n.text("Version %@", release.version), footer: release.date) {
+                ForEach(Array(release.features(for: ReleaseFeed.platform).enumerated()), id: \.offset) { index, feature in
+                    #if os(tvOS)
+                    // Each feature is a row the remote can land on, which is how the page scrolls.
+                    Button {} label: { row(index, feature).frame(maxWidth: .infinity, alignment: .leading) }
+                        .glassRow()
+                    #else
+                    row(index, feature)
+                    #endif
+                }
+            }
+        }
+    }
+
+    private func row(_ index: Int, _ feature: ReleaseFeed.Feature) -> some View {
+        HStack(alignment: .top, spacing: Size.gap) {
+            ReleaseArt(symbol: feature.symbol, index: index, tile: Size.tile)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(feature.title.text()).font(.headline)
+                Text(feature.detail.text()).font(.subheadline).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private enum Size {
+        #if os(tvOS)
+        static let tile: CGFloat = 64, gap: CGFloat = 24
+        #else
+        static let tile: CGFloat = 36, gap: CGFloat = 12
+        #endif
+    }
+}
+
 /// A feature's 16:9 artwork: a deep gradient with a lit corner and the feature's symbol.
 private struct ReleaseArt: View {
     let symbol: String
@@ -706,10 +769,14 @@ private struct MacInstallActions: View {
 
 // MARK: Settings
 
-/// The small "New" capsule on the Settings entry while an update waits.
+/// The small "New" capsule on the Settings entry while an update waits; a symbol in its place where one is given (a new
+/// holiday's present).
 struct NewBadge: View {
+    var symbol: String?
     var body: some View {
-        Text(L10n.text("New"))
+        Group {
+            if let symbol { Image(systemName: symbol).accessibilityLabel(L10n.text("New")) } else { Text(L10n.text("New")) }
+        }
             .font(.caption2.weight(.bold)).foregroundStyle(Brand.onAccent)
             .padding(.horizontal, 7).padding(.vertical, 2)
             .background(Brand.accent, in: Capsule())

@@ -49,7 +49,8 @@ private func document(_ origin: String, keys: [String]) throws -> Subscription {
     // The hidden source leaves its subscription's group for the Hidden group at the end.
     #expect(hidden.map(\.id) == ["pinned", "https://one.example/a.json", "hidden"])
     #expect(hidden[0].sites.map(\.key) == ["secret"])
-    #expect(hidden[1].sites.map(\.key) == ["show"])
+    // A pinned source stays in its subscription's group as well (#10613).
+    #expect(hidden[1].sites.map(\.key) == ["show", "secret"])
     #expect(hidden[2].sites.map(\.key) == ["other"])
     let shown = SourceGroups.make(entries: entries, documents: documents, builtIns: [], builtInOrigin: first.origin, mergedSites: merged.sites, pinOrder: [secret], userHidden: { $0.key == "other" }, includeHidden: true, jarURL: nil)
     #expect(shown.map(\.id) == ["pinned", "https://one.example/a.json", "https://two.example/b.json"])
@@ -178,6 +179,51 @@ private func document(_ origin: String, sites: [(key: String, api: String)]) thr
     let hidden = SourceGroup(kind: .hidden, title: "Hidden Sources", sites: [site])
     #expect(SubscriptionFiling.away(entry: subscription, groups: [hidden], document: copy, folders: [folder], folderKey: folderKey))
     #expect(!SubscriptionFiling.away(entry: subscription, groups: [hidden], document: copy, folders: [SourceFolder(name: "Mine")], folderKey: folderKey))
+    // All at once, the same answers.
+    let documents = [subscription.address: copy]
+    let address: Set<String> = [subscription.address]
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [group], documents: documents, folders: [folder], folderKey: folderKey) == address)
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [group], documents: documents, folders: [], folderKey: folderKey).isEmpty)
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [hidden], documents: documents, folders: [folder], folderKey: folderKey) == address)
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [hidden], documents: documents, folders: [SourceFolder(name: "Mine")], folderKey: folderKey).isEmpty)
+    // Only some of its sources filed, the rest hidden: hiding the last unfiled source empties its own group, but
+    // the card stays, or the subscription could not be edited short of unhiding everything (#8104).
+    let partly = try document("https://one.example/a.json", keys: ["show", "other"])
+    var other = try #require(partly.sites.first { $0.key == "other" })
+    other.provenance = SourceProvenance(origin: partly.origin, spider: nil)
+    let partlyHidden = SourceGroup(kind: .hidden, title: "Hidden Sources", sites: [other])
+    #expect(!SubscriptionFiling.away(entry: subscription, groups: [group, partlyHidden], document: partly, folders: [folder], folderKey: folderKey))
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [group, partlyHidden],
+                                             documents: [subscription.address: partly], folders: [folder], folderKey: folderKey).isEmpty)
+    // Off, or with a source of its own that was never filed, it stays.
+    #expect(SubscriptionFiling.awayAddresses(entries: [entry(copy.origin.absoluteString, name: "One", enabled: false)], groups: [group], documents: documents, folders: [folder], folderKey: folderKey).isEmpty)
+    let own = SourceGroup(kind: .subscription(subscription.address), title: "One", sites: [site, other])
+    #expect(SubscriptionFiling.awayAddresses(entries: [subscription], groups: [group, own], documents: [subscription.address: partly], folders: [folder], folderKey: folderKey).isEmpty)
+}
+
+/// Hide Grouped Subscriptions with the page's own groups, where a filed source stays in its subscription's too (#9935).
+@Test func aSubscriptionFiledWholeStandsDownInThePagesGroups() throws {
+    let first = try document("https://one.example/a.json", keys: ["show", "other"])
+    let second = try document("https://two.example/b.json", keys: ["more"])
+    let one = entry(first.origin.absoluteString, name: "One", enabled: true), two = entry(second.origin.absoluteString, name: "Two", enabled: true)
+    let documents = [one.address: first, two.address: second]
+    let merged = try #require(Subscription.merge([first, second]))
+    let folderKey = { (site: Site) in SourceFolders.key(site, origin: merged.origin) }
+    func away(filing keys: Set<String>, pinned: Set<String> = [], hidden: Set<String> = []) -> Set<String> {
+        let folder = SourceFolder(id: "mine", name: "Mine", keys: merged.sites.filter { keys.contains($0.key) }.map(folderKey))
+        let groups = SourceGroups.make(entries: [one, two], documents: documents, builtIns: [], builtInOrigin: merged.origin, mergedSites: merged.sites,
+                                       pinOrder: merged.sites.filter { pinned.contains($0.key) }, userHidden: { hidden.contains($0.key) },
+                                       includeHidden: false, jarURL: nil, folders: [folder], folderKey: folderKey)
+        return SubscriptionFiling.awayAddresses(entries: [one, two], groups: groups, documents: documents, folders: [folder], folderKey: folderKey)
+    }
+    #expect(away(filing: []).isEmpty)
+    #expect(away(filing: ["show"]).isEmpty)
+    #expect(away(filing: ["show", "other"]) == [one.address])
+    #expect(away(filing: ["show", "other", "more"]) == [one.address, two.address])
+    // Filed and hidden or pinned still counts as filed; hidden or pinned alone keeps the card.
+    #expect(away(filing: ["show", "other"], pinned: ["show"], hidden: ["other"]) == [one.address])
+    #expect(away(filing: ["show"], pinned: ["other"]).isEmpty)
+    #expect(away(filing: ["show"], hidden: ["other"]).isEmpty)
 }
 
 @Test func driveSourcesGetTheirOwnGroupAfterRecommendedAndKeepTheirOtherGroups() throws {
@@ -204,15 +250,17 @@ private func document(_ origin: String, sites: [(key: String, api: String)]) thr
     // Without drives or servers there is no such group; without Yingxia's own sources it stands alone.
     #expect(make([drive], [], { _ in false }, []).map(\.id) == ["builtIn"])
     #expect(make([server], [], { _ in false }, []).map(\.id) == ["cloudFiles"])
-    // Hiding, pinning and the viewer's own groups still take drive sources out of it, as they do Recommended's.
+    // Hiding and pinning still take drive sources out of it, as they do Recommended's; the viewer's own groups list them
+    // as well, leaving them where they were.
     #expect(make([server, drive], [], { $0.key == server.key }, []).map(\.id) == ["builtIn", "hidden"])
     #expect(make([server, drive], [server], { _ in false }, []).map(\.id) == ["pinned", "builtIn"])
     let mine = SourceFolder(id: "mine", name: "Mine", keys: [server.key])
     #expect(make([server, quark], [], { _ in false }, [mine]).map(\.id) == ["cloudFiles", SourceGroup.folderID("mine")])
-    // A pinned source moved into the viewer's group shows there, not in Pinned (#5187).
+    // A pinned source added to the viewer's group shows there and stays in Pinned.
     let filedPin = make([server, drive], [server], { _ in false }, [mine])
-    #expect(filedPin.map(\.id) == ["builtIn", SourceGroup.folderID("mine")])
-    #expect(filedPin[1].sites.map(\.key) == [server.key])
+    #expect(filedPin.map(\.id) == ["pinned", "builtIn", SourceGroup.folderID("mine")])
+    #expect(filedPin[0].sites.map(\.key) == [server.key])
+    #expect(filedPin[2].sites.map(\.key) == [server.key])
     // Watch Now's row keeps them with the built-in sources, as before.
     let row = SourceGroups.homeRow(pinned: [], builtIn: [server, drive, quark], groups: groups)
     #expect(row.map(\.key) == [server.key, drive.key, quark.key, channel.key])
@@ -262,6 +310,26 @@ private func document(_ origin: String, sites: [(key: String, api: String)]) thr
     #expect(SubscriptionOrder.moving("jia", onto: "missing", in: displayed) == displayed)
 }
 
+@Test func movingAGroupToAnEndLeavesTheHiddenSlot() {
+    let displayed = ["jia", "bing", "ding"]
+    #expect(SubscriptionOrder.moving("ding", toFront: true, in: displayed) == ["ding", "jia", "bing"])
+    #expect(SubscriptionOrder.moving("jia", toFront: false, in: displayed) == ["bing", "ding", "jia"])
+    #expect(SubscriptionOrder.moving("jia", toFront: true, in: displayed) == displayed)
+    #expect(SubscriptionOrder.moving("ding", toFront: false, in: displayed) == displayed)
+    #expect(SubscriptionOrder.moving("missing", toFront: true, in: displayed) == displayed)
+    // Applied to the full list, the turned-off entry between the shown ones keeps its slot.
+    let entries = [
+        entry("jia", name: "Jia", enabled: true),
+        entry("yi", name: "Yi", enabled: false),
+        entry("bing", name: "Bing", enabled: true),
+        entry("ding", name: "Ding", enabled: true),
+    ]
+    let front = SubscriptionOrder.applying(displayed: SubscriptionOrder.moving("ding", toFront: true, in: displayed), to: entries)
+    #expect(front.map(\.address) == ["ding", "yi", "jia", "bing"])
+    let back = SubscriptionOrder.applying(displayed: SubscriptionOrder.moving("jia", toFront: false, in: displayed), to: entries)
+    #expect(back.map(\.address) == ["bing", "yi", "ding", "jia"])
+}
+
 @Test func draggingAVisibleSubscriptionLeavesTheHiddenSlot() {
     let entries = [
         entry("jia", name: "Jia", enabled: true),
@@ -287,4 +355,43 @@ private func document(_ origin: String, sites: [(key: String, api: String)]) thr
     #expect(!site(.object(["type": .string("rect"), "ratio": .number(0.75)])).landscapeCovers)
     #expect(!site(.object(["type": .string("oval"), "ratio": .number(1.5)])).landscapeCovers)
     #expect(!site(.object(["type": .string("list")])).landscapeCovers)
+}
+
+@Test func pickerIdentifiersHideSignedAddresses() {
+    let address = "https://user:password@example.org/sub?token=secret"
+    let group = SourceGroup(kind: .subscription(address), title: "Test", sites: [])
+    let id = SourceLists.accessibilityID(group.id)
+    #expect(id.count == 64 && id.allSatisfy(\.isHexDigit))
+    #expect(id != SourceLists.accessibilityID(address + "2"))
+}
+
+/// The same sweep's other rows (#8314, #8334): a subscription group's id is its address, so no row may
+/// put group.id or an entry's address into an accessibility identifier unhashed.
+@Test func groupRowIdentifiersHashSubscriptionAddresses() throws {
+    let root = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    for file in ["App/SitesView.swift", "App/SourcesLibraryView.swift", "App/SearchSourcesEditor.swift", "App/SettingsView.swift"] {
+        let text = try String(contentsOf: root.appendingPathComponent(file), encoding: .utf8)
+        for line in text.split(separator: "\n") where line.contains("accessibilityIdentifier") {
+            #expect(!line.contains("+ group.id"), "\(file): \(line)")
+            #expect(!line.contains("+ entry.address"), "\(file): \(line)")
+        }
+    }
+}
+
+
+/// Watch Now rows draw Bilibili's video stills and a Landscape Cover Shape wide (#10365, #10342);
+/// Bilibili's poster lists and an Automatic poster source stay posters.
+@Test func watchNowLandscapeCoversFollowTheSourceAndTheChoice() {
+    func site(key: String, style: JSONValue? = nil) -> Site {
+        var raw: [String: JSONValue] = [:]
+        if let style { raw["style"] = style }
+        return Site(key: key, name: key, type: 3, api: "csp_A", raw: raw)
+    }
+    let bilibili = site(key: Bilibili.siteKey)
+    #expect(bilibili.watchNowLandscapeCovers(firstVideoID: "BV1xx411c7mD", choice: .automatic))
+    #expect(!bilibili.watchNowLandscapeCovers(firstVideoID: "ss12345", choice: .automatic))
+    #expect(!site(key: "a").watchNowLandscapeCovers(firstVideoID: "1", choice: .automatic))
+    #expect(site(key: "a").watchNowLandscapeCovers(firstVideoID: "1", choice: .landscape))
+    #expect(site(key: "a", style: .object(["type": .string("rect"), "ratio": .number(1.597)]))
+        .watchNowLandscapeCovers(firstVideoID: "1", choice: .automatic))
 }

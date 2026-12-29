@@ -288,6 +288,8 @@ public struct SyncedMangaSource: Codable, Equatable, Sendable {
     public var rank: Int
     /// The code of a source pasted or imported from a file, while it fits; nil for one with an address.
     public var script: String?
+    /// `"py"` for a TVBox Python spider; nil for a Venera script, as older builds sent.
+    public var kind: String? = nil
 }
 
 extension MangaSources {
@@ -295,8 +297,13 @@ extension MangaSources {
         var values: [String: SyncedMangaSource] = [:], used = 0
         for (rank, source) in installed.enumerated() where values[source.key] == nil {
             let origin = SourceSync.fetchable(source.origin)
-            let script = origin != nil ? nil : SourceSync.take(SourceSync.scriptFile(file(source.key)), used: &used, budget: SourceSync.mangaScriptBudget)
-            values[source.key] = SyncedMangaSource(name: source.name, version: source.version, origin: origin, rank: rank, script: script)
+            // A comic file is not a script and never travels as one: `scriptFile` reads its
+            // file whole, and an archive added from a file (no address to fetch it from
+            // again) runs to hundreds of megabytes. Its name and address sync; its copy
+            // stays on the device that has it.
+            let script = origin != nil || source.isFile ? nil
+                : SourceSync.take(SourceSync.scriptFile(file(source.key)), used: &used, budget: SourceSync.mangaScriptBudget)
+            values[source.key] = SyncedMangaSource(name: source.name, version: source.version, origin: origin, rank: rank, script: script, kind: source.kind)
         }
         return values
     }
@@ -311,16 +318,16 @@ extension MangaSources {
                 let value = item.value
                 var source = list.first { $0.key == item.id }
                     ?? MangaInstalledSource(key: item.id, name: value.name, version: value.version, origin: value.origin, installed: Date(), revision: "")
-                if let script = value.script {
-                    if SourceSync.write(script, to: file(item.id)) { reset.insert(item.id) }
+                if let script = value.script, value.kind != "file" {
+                    if SourceSync.write(script, to: file(item.id, kind: value.kind)) { reset.insert(item.id) }
                     source.revision = PluginChecksum.sha256(Data(script.utf8))
                 } else if source.version != value.version, value.origin != nil {
                     // Updated on another device: this one fetches the newer code from the address.
-                    try? FileManager.default.removeItem(at: file(item.id))
+                    try? FileManager.default.removeItem(at: file(item.id, kind: value.kind))
                     source.revision = ""
                     reset.insert(item.id)
                 }
-                source.name = value.name; source.version = value.version; source.origin = value.origin
+                source.name = value.name; source.version = value.version; source.origin = value.origin; source.kind = value.kind
                 next.append(source)
             }
             let kept = Set(next.map(\.key))
@@ -330,8 +337,9 @@ extension MangaSources {
             save()
         }
         for key in removed {
-            try? FileManager.default.removeItem(at: file(key))
-            if self === Self.shared { MangaSourceData.shared.remove(key) }
+            try? FileManager.default.removeItem(at: file(key, kind: nil))
+            try? FileManager.default.removeItem(at: file(key, kind: "py"))
+            if self === Self.shared { forgetData(key) }
         }
         let resetting = reset.union(removed)
         if !resetting.isEmpty { Task { for key in resetting { await MangaRuntime.shared.reset(key) } } }
@@ -526,6 +534,12 @@ extension NovelLibrary {
 
     public static func syncValues(_ shelf: [ShelfBook]) -> [String: ShelfBook] {
         Dictionary(shelf.map { ($0.id, synced($0)) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Two copies of a shelf book that changed on different devices (#8254): the reading place of `place` (the copy
+    /// read more recently) with the bookmarks and chapter updates of `edits`.
+    public static func combining(_ place: ShelfBook, _ edits: ShelfBook) -> ShelfBook {
+        edits.takingPlace(of: place)
     }
 
     /// The shelf merged with other devices', most recently read first, and the books it no longer holds. A book still read

@@ -2,18 +2,38 @@ import Foundation
 
 /// Search answers on disk (`Database`, in Caches): every source's first page as it arrives, and the later pages of
 /// sources whose cards no longer fit in memory (`SearchModel`'s window). A search is one run; each `SearchModel`
-/// keeps its last few complete runs for five minutes, so searching the same words again answers from here, and
+/// keeps its last few complete runs for ten minutes (#4226), so searching the same words again answers from here, and
 /// deletes its older runs when it starts a new search. Everything is deleted at launch.
 ///
 /// Writes are queued (`append`, `finish`) and run off the caller's thread in order; reads wait for them.
 public final class SearchResultStore: @unchecked Sendable {
     /// The app's store; nil if the file can't be created (searches then keep everything in memory, as before).
     public static let shared: SearchResultStore? = {
-        let url = Database.url(name: "SearchResults", location: .caches)
+        // A file of this process's own: with one name for all, a second copy of the app (or a test run) deleted it under
+        // the first, whose searches then failed to store anything.
+        let url = Database.url(name: "SearchResults-\(ProcessInfo.processInfo.processIdentifier)", location: .caches)
         // A new launch never reads an old search: start empty.
-        Database.remove(url)
+        removeOld(in: url.deletingLastPathComponent())
         return try? SearchResultStore(url: url)
     }()
+
+    /// Deletes the files earlier launches left, and the one name they all shared before; not a running copy's.
+    static func removeOld(in folder: URL, isRunning: (Int32) -> Bool = SearchResultStore.isRunning) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        for name in names where name.hasPrefix("SearchResults") && name.hasSuffix(".sqlite") {
+            let process = Int32(name.dropFirst("SearchResults-".count).dropLast(".sqlite".count))
+            if let process, process != ProcessInfo.processInfo.processIdentifier, isRunning(process) { continue }
+            Database.remove(folder.appendingPathComponent(name))
+        }
+    }
+    /// Only a Mac runs two copies at once; elsewhere another process's number says nothing about ours.
+    private static func isRunning(_ process: Int32) -> Bool {
+        #if os(macOS)
+        kill(process, 0) == 0 || errno == EPERM
+        #else
+        false
+        #endif
+    }
 
     /// What the file may hold across every run; older runs go first when it grows past it.
     static let fileLimit = 384 << 20
@@ -48,7 +68,7 @@ public final class SearchResultStore: @unchecked Sendable {
 
     /// Starts a run for `owner` (one `SearchModel`) and deletes that owner's runs a repeated search can no longer
     /// use: older than `keepFor`, or past the newest `keeping`. Then makes the file fit `fileLimit`.
-    public func begin(owner: String, keyword: String, identity: String, keeping: Int = 5, keepFor: TimeInterval = 300,
+    public func begin(owner: String, keyword: String, identity: String, keeping: Int = 5, keepFor: TimeInterval = 600,
                       now: Date = Date()) -> Int? {
         let run = try? database.write { db -> Int in
             try db.execute("""
@@ -125,7 +145,7 @@ public final class SearchResultStore: @unchecked Sendable {
     }
 
     /// The owner's newest complete run for these words within `within` seconds, with its answers in arrival order.
-    public func reusable(owner: String, keyword: String, identity: String, within: TimeInterval = 300,
+    public func reusable(owner: String, keyword: String, identity: String, within: TimeInterval = 600,
                          now: Date = Date()) -> (run: Int, answers: [Answer])? {
         try? database.read { db -> (run: Int, answers: [Answer])? in
             guard let run = try db.scalar("""

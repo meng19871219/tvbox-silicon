@@ -10,6 +10,15 @@ public enum SubtitleMatch {
         order(subtitles.map(\.name), video: video).map { subtitles[$0] }
     }
 
+    /// The name to match a channel's external subtitles against: the release file when the address has one,
+    /// else the title. A cached channel's address is `tvbox-download://<id>`, so it uses the title (#10484).
+    public static func videoName(for channel: Channel) -> String {
+        let last = channel.url.lastPathComponent.removingPercentEncoding ?? channel.url.lastPathComponent
+        let videos: Set<String> = ["mkv", "mp4", "m4v", "avi", "mov", "ts", "m2ts", "wmv", "flv", "webm", "rmvb"]
+        guard videos.contains((last as NSString).pathExtension.lowercased()) else { return channel.name }
+        return episode(channel.name) != nil || last.isEmpty ? channel.name : last
+    }
+
     /// The indices of the subtitle file names that belong to `video`, best first.
     static func order(_ names: [String], video: String) -> [Int] {
         let wanted = episode(video)
@@ -27,18 +36,33 @@ public enum SubtitleMatch {
     /// Season and episode a file or title names: `S01E02`, `1x02`, `EP02`, `第2集`, `[02]` or ` - 02 `.
     /// A season-less name counts as season 1.
     public static func episode(_ name: String) -> Episode? {
-        let text = stripExtension(name)
-        if let match = text.firstMatch(of: /(?i)s(\d{1,2})[ ._-]?e(\d{1,4})/) { return Episode(Int(match.1), Int(match.2)) }
-        if let match = text.firstMatch(of: /(?i)(?:^|[^0-9a-z])(\d{1,2})x(\d{2,3})(?![0-9])/) { return Episode(Int(match.1), Int(match.2)) }
-        if let match = text.firstMatch(of: /(?i)(?:^|[^0-9a-z])(?:ep|e)[ ._-]?(\d{1,4})(?![0-9])/) { return Episode(1, Int(match.1)) }
-        if let match = text.firstMatch(of: /第\s*(\d{1,4})\s*[集话話回]/) { return Episode(1, Int(match.1)) }
-        if let match = text.wholeMatch(of: /\s*(\d{1,3})\s*/) { return Episode(1, Int(match.1)) }
+        let text = stripExtension(driveFile(name).file)
+        if let match = text.firstMatch(of: /(?i)s([0-9]{1,2})[ ._-]?e([0-9]{1,4})/) { return Episode(Int(match.1), Int(match.2)) }
+        if let match = text.firstMatch(of: /(?i)(?:^|[^0-9a-z])([0-9]{1,2})x([0-9]{2,3})(?![0-9])/) { return Episode(Int(match.1), Int(match.2)) }
+        if let match = text.firstMatch(of: /(?i)(?:^|[^0-9a-z])(?:ep|e)[ ._-]?([0-9]{1,4})(?![0-9])/) { return Episode(1, Int(match.1)) }
+        if let match = text.firstMatch(of: /第\s*([0-9]{1,4})\s*[集话話回]/) { return Episode(1, Int(match.1)) }
+        // 第十二集, which was episode 0: \d takes 十二, Int doesn't.
+        if let match = text.firstMatch(of: /第[零〇一二两三四五六七八九十百]+[集话話回]/) {
+            return CatalogDanmakuMatcher.episodeNumber(String(match.output)).map { Episode(1, $0) }
+        }
+        if let match = text.wholeMatch(of: /\s*([0-9]{1,3})\s*/) { return Episode(1, Int(match.1)) }
         // A two- or three-digit number in brackets or between separators (anime releases), never a codec, a year or a
         // resolution; one digit alone is too often a sound format's (5.1).
-        if let match = text.firstMatch(of: /(?:^|[\[\s._\-【])(\d{2,3})(?:v\d)?(?:[\]\s._\-】]|$)/), let number = Int(match.1),
+        if let match = text.firstMatch(of: /(?:^|[\[\s._\-【])([0-9]{2,3})(?:v[0-9])?(?:[\]\s._\-】]|$)/), let number = Int(match.1),
            ![264, 265, 480, 576, 720].contains(number), !text.contains("\(number)p") { return Episode(1, number) }
         return nil
     }
+
+    /// A drive source's episode name as its file and its folder's note: `[4.8GB]04.mkv【01 第一季 全8集】` is `04.mkv` and
+    /// `01 第一季 全8集`. The note's number belongs to the folder: read as the episode, every file in it was episode 1 (#8637).
+    static func driveFile(_ name: String) -> (file: String, note: String?) {
+        let file = name.replacing(sizeTag, with: "")
+        guard let match = file.firstMatch(of: notedFile) else { return (file, nil) }
+        return (String(match.1), String(match.2))
+    }
+    // Built once: a title page reads every episode's name as it draws.
+    nonisolated(unsafe) private static let sizeTag = /(?i)^\s*[\[【]\s*\d+(?:\.\d+)?\s*[gmkt]b?\s*[\]】]\s*/
+    nonisolated(unsafe) private static let notedFile = /(?i)^(.*?\.(?:mkv|mp4|m4v|mov|avi|ts|m2ts|flv|rmvb|webm|wmv))\s*【(.*)$/
 
     public struct Episode: Hashable, Sendable {
         public let season: Int, number: Int

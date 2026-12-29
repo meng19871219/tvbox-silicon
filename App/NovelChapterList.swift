@@ -98,17 +98,21 @@ struct NovelChapterList: View {
     let current: Int?
     var colors: NovelListColors = .standard
     let open: (Int) -> Void
-    /// Saves the chapters in `indexes` for offline reading (#1816); nil where the app does not offer it.
-    var download: ((_ indexes: [Int]) async -> Void)? = nil
+    /// Saves the chapters in `indexes` for offline reading (#1816), reporting settled/total as it goes;
+    /// nil where the app does not offer it.
+    var download: ((_ indexes: [Int], _ progress: @escaping @MainActor @Sendable (Int, Int) -> Void) async -> Void)? = nil
 
     @State private var sections: [NovelChapterSection] = []
     @State private var longestNumber = 0
     @State private var query = ""
-    @State private var newestFirst = false
+    /// Kept for every book, as the video page keeps its episode order (#9397).
+    @AppStorage("novelChaptersReversed") private var newestFirst = false
     @State private var scrolled = false
     /// The row of the chapter being read has been on screen: the list opened there (#3997).
     @State private var currentShown = false
     @State private var downloading = false
+    /// Chapters settled and chapters being fetched, while a download runs.
+    @State private var downloadProgress: (Int, Int)?
     /// How many of the book's chapters are saved for reading offline.
     @State private var savedCount = 0
     /// Where the list is and whether it moves, for the fast-scroll handle (#1199). Only the handle reads it: kept as
@@ -118,7 +122,8 @@ struct NovelChapterList: View {
 
     private var count: Int { sections.reduce(0) { $0 + $1.rows.count } }
     #if os(tvOS)
-    private let digitWidth: CGFloat = 17
+    // Callout's digits are about 19 pt wide on the TV: at 17 a two-digit number broke onto two lines.
+    private let digitWidth: CGFloat = 21
     #else
     private let digitWidth: CGFloat = 8.5
     #endif
@@ -228,7 +233,7 @@ struct NovelChapterList: View {
         let isRead = current.map { row.index < $0 } ?? false
         return HStack(spacing: 0) {
             if numberWidth > 0 {
-                Text(row.number ?? "").font(.callout.monospacedDigit()).foregroundStyle(colors.text.opacity(0.4))
+                Text(row.number ?? "").font(.callout.monospacedDigit()).foregroundStyle(colors.text.opacity(0.4)).lineLimit(1)
                     .frame(width: numberWidth, alignment: .trailing).padding(.trailing, 24)
             }
             Text(ContentText.display(row.title)).font(.body.weight(isCurrent ? .bold : .regular)).lineLimit(1)
@@ -371,7 +376,8 @@ struct NovelChapterList: View {
                 }
                 .accessibilityHint(L10n.text("Reverse Order"))
                 if let download {
-                    pill(downloading ? L10n.text("Downloading…") : savedCount > 0 ? L10n.text("Offline: %lld", savedCount) : L10n.text("Download Offline"),
+                    pill(downloading ? downloadProgress.map { L10n.text("Downloading… %@ of %@", "\($0.0)", "\($0.1)") } ?? L10n.text("Downloading…")
+                                      : savedCount > 0 ? L10n.text("Offline: %lld", savedCount) : L10n.text("Download Offline"),
                          symbol: savedCount > 0 && !downloading ? "checkmark.icloud" : "arrow.down.icloud") {
                         downloadChapters(download)
                     }
@@ -399,18 +405,29 @@ struct NovelChapterList: View {
         #endif
     }
 
-    /// Saves the next 50 chapters from the one being read for offline reading (#1816), the already-saved ones skipped,
-    /// then counts again what is saved.
-    private func downloadChapters(_ download: @escaping ([Int]) async -> Void) {
+    /// Saves the next 50 chapters from the one being read for offline reading (#1816) that are not
+    /// saved yet, then counts again what is saved. The already-saved ones are left out of the 50,
+    /// not just skipped inside it: counting them in the window meant a second tap asked for the
+    /// same 50 again and chapter 51 onward could never be reached from here.
+    private func downloadChapters(_ download: @escaping ([Int], @escaping @MainActor @Sendable (Int, Int) -> Void) async -> Void) {
         guard !downloading else { return }
-        let start = max(0, current ?? 0)
-        let indexes = Array(chapters.indices.filter { $0 >= start && !chapters[$0].isVolume }.prefix(50))
-        guard !indexes.isEmpty else { return }
         downloading = true
-        Task {
-            await download(indexes)
+        downloadProgress = nil
+        let start = max(0, current ?? 0)
+        Task { @MainActor in
+            let saved = await NovelBooks.shared.savedIndexes(book, chapters: chapters)
+            let indexes = Array(chapters.indices.filter { $0 >= start && !chapters[$0].isVolume && !saved.contains($0) }.prefix(50))
+            if !indexes.isEmpty {
+                await NovelStore.shared.trackDownload(name: book.name) { report in
+                    await download(indexes) { done, total in
+                        downloadProgress = (done, total)
+                        report(done, total)
+                    }
+                }
+            }
             savedCount = await NovelBooks.shared.savedCount(book, chapters: chapters)
             downloading = false
+            downloadProgress = nil
         }
     }
 
@@ -447,7 +464,7 @@ struct NovelChapterList: View {
         return HStack(spacing: 0) {
             if numberWidth > 0 {
                 Text(row.number ?? "")
-                    .font(.footnote.monospacedDigit())
+                    .font(.footnote.monospacedDigit()).lineLimit(1)
                     .foregroundStyle(colors.text.opacity(isCurrent ? 0.75 : 0.38))
                     .frame(width: numberWidth, alignment: .trailing)
                     .padding(.trailing, 14)
@@ -662,7 +679,8 @@ struct NovelChapterGrid: View {
     @State private var sections: [NovelChapterSection] = []
     @State private var longestNumber = 0
     @State private var query = ""
-    @State private var newestFirst = false
+    /// Kept for every book, as the video page keeps its episode order (#9397).
+    @AppStorage("novelChaptersReversed") private var newestFirst = false
     @State private var searching = false
     @FocusState private var searchFocused: Bool
 
@@ -708,11 +726,13 @@ struct NovelChapterGrid: View {
                                 Rectangle().fill(.primary.opacity(0.12)).frame(height: 0.5)
                             }
                             .foregroundStyle(.secondary)
-                            .padding(.top, 22).padding(.bottom, 6)
+                            .padding(.horizontal, 12).padding(.top, 22).padding(.bottom, 6)
                         }
                     }
                 }
             }
+            // The titles in line with the heading; a cell's plate reaches past them.
+            .padding(.horizontal, -12)
         }
         .task(id: chapters.count) {
             sections = NovelChapterNumbers.sections(chapters)
@@ -726,7 +746,7 @@ struct NovelChapterGrid: View {
 
     private var heading: some View {
         HStack(alignment: .center, spacing: 10) {
-            Text(L10n.text("Chapters")).font(.title3.weight(.bold))
+            Text(L10n.text("Chapters")).font(.system(size: DiscoverLayout.heading, weight: .semibold))
             Text("\(count)").font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
             if count > 1 {
                 Button { withAnimation(.smooth(duration: 0.4)) { newestFirst.toggle() } } label: {
@@ -796,10 +816,11 @@ private struct NovelChapterCell: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 0) {
-                if numberWidth > 0 {
-                    Text(row.number ?? "").font(.callout.monospacedDigit())
+                // A chapter without a number (a notice, a foreword) starts where the numbers do.
+                if numberWidth > 0, let number = row.number {
+                    Text(number).font(.callout.monospacedDigit())
                         .foregroundStyle(isCurrent ? AnyShapeStyle(Brand.onAccent.opacity(0.75)) : AnyShapeStyle(.tertiary))
-                        .frame(width: numberWidth, alignment: .trailing)
+                        .frame(width: numberWidth, alignment: .leading)
                         .padding(.trailing, 12)
                 }
                 Text(ContentText.display(row.title)).font(.body.weight(isCurrent ? .semibold : .regular)).lineLimit(1)
@@ -834,20 +855,54 @@ struct NovelChapterTVGrid: View {
 
     @State private var sections: [NovelChapterSection] = []
     @State private var longestNumber = 0
-    @State private var newestFirst = false
+    /// Kept for every book, as the video page keeps its episode order (#9397).
+    @AppStorage("novelChaptersReversed") private var newestFirst = false
+    /// Which hundred chapters show, in the order shown.
+    @State private var block = 0
 
+    /// Chapters a long book shows at a time. Every chapter a button made each Down weigh them all: 1.7 s a press with
+    /// 1,757 chapters, against 0.27 s with 194 (the focus engine's occlusion checks, QA profile 12-22).
+    private static let blockSize = 100
     private var count: Int { sections.reduce(0) { $0 + $1.rows.count } }
+    private var blocks: Int { count > Self.blockSize * 3 / 2 ? (count + Self.blockSize - 1) / Self.blockSize : 1 }
     private var numberWidth: CGFloat {
-        longestNumber == 0 ? 0 : CGFloat(max(2, longestNumber)) * 15 + 6
+        // Callout's digits are about 19 pt wide on the TV: at 15 a two-digit number broke onto two lines.
+        longestNumber == 0 ? 0 : CGFloat(max(2, longestNumber)) * 21 + 6
     }
     private var shown: [NovelChapterSection] {
         newestFirst ? sections.reversed().map { var section = $0; section.rows.reverse(); return section } : sections
+    }
+    /// The chosen hundred of `shown`, each section cut to its part of them.
+    private var visible: [NovelChapterSection] {
+        let shown = shown
+        guard blocks > 1 else { return shown }
+        let lower = min(block, blocks - 1) * Self.blockSize, upper = lower + Self.blockSize
+        var seen = 0
+        return shown.compactMap { section in
+            let start = seen
+            seen += section.rows.count
+            let from = max(lower - start, 0), to = min(upper - start, section.rows.count)
+            guard from < to else { return nil }
+            var part = section
+            part.rows = Array(section.rows[from..<to])
+            return part
+        }
+    }
+    /// "1–100", or "1757–1658" newest first: the chapters' places in the book.
+    private func blockTitle(_ index: Int) -> String {
+        let first = index * Self.blockSize + 1, last = min((index + 1) * Self.blockSize, count)
+        return newestFirst ? "\(count - first + 1)–\(count - last + 1)" : "\(first)–\(last)"
+    }
+    /// The hundred holding the chapter last read.
+    private func blockOfCurrent() -> Int {
+        guard let current, let place = shown.flatMap(\.rows).firstIndex(where: { $0.index == current }) else { return 0 }
+        return place / Self.blockSize
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 26) {
             HStack {
-                Button { withAnimation(.smooth) { newestFirst.toggle() } } label: {
+                Button { withAnimation(.smooth) { newestFirst.toggle(); block = 0 } } label: {
                     HStack(spacing: 12) {
                         Image(systemName: newestFirst ? "arrow.down" : "arrow.up").contentTransition(.symbolEffect(.replace))
                         Text(L10n.text("Chapters"))
@@ -859,8 +914,25 @@ struct NovelChapterTVGrid: View {
                 .accessibilityAddTraits(newestFirst ? .isSelected : [])
                 Spacer()
             }
+            // In line with the rows' own text, which a row insets by as much.
+            .padding(.leading, 28)
+            if blocks > 1 {
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 14) {
+                        ForEach(0..<blocks, id: \.self) { index in
+                            Button { block = index } label: { Text(blockTitle(index)).monospacedDigit() }
+                                .glassPill(selected: index == block)
+                                .accessibilityAddTraits(index == block ? .isSelected : [])
+                        }
+                    }
+                    .padding(.vertical, 12).padding(.leading, 28)
+                }
+                .scrollClipDisabled()
+                .scrollIndicators(.hidden)
+                .focusSection()
+            }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 540), spacing: 24, alignment: .leading)], alignment: .leading, spacing: 6) {
-                ForEach(shown) { section in
+                ForEach(visible) { section in
                     Section {
                         ForEach(section.rows) { row in
                             Button { open(row.index) } label: { label(row) }
@@ -884,6 +956,7 @@ struct NovelChapterTVGrid: View {
         .task(id: chapters.count) {
             sections = NovelChapterNumbers.sections(chapters)
             longestNumber = NovelChapterNumbers.longestNumber(sections)
+            block = blockOfCurrent()
         }
     }
 
@@ -891,9 +964,9 @@ struct NovelChapterTVGrid: View {
         let isCurrent = row.index == current
         let isRead = current.map { row.index < $0 } ?? false
         return HStack(spacing: 0) {
-            if numberWidth > 0 {
-                Text(row.number ?? "").font(.callout.monospacedDigit()).foregroundStyle(.tertiary)
-                    .frame(width: numberWidth, alignment: .trailing).padding(.trailing, 20)
+            if numberWidth > 0, let number = row.number {
+                Text(number).font(.callout.monospacedDigit()).foregroundStyle(.tertiary).lineLimit(1)
+                    .frame(width: numberWidth, alignment: .leading).padding(.trailing, 20)
             }
             Text(ContentText.display(row.title)).font(.callout.weight(isCurrent ? .bold : .regular)).lineLimit(1)
                 .foregroundStyle(Color.primary.opacity(isRead && !isCurrent ? 0.5 : 1))
@@ -915,26 +988,40 @@ struct NovelDownloadSheet: View {
 
     @State private var selected: Set<Int> = []
     @State private var offline: Set<Int> = []
+    /// Whether the saved-chapter scan has finished: Select All and Download wait for it, since `offline` is still
+    /// empty until then and would count or tick chapters already on disk.
+    @State private var offlineLoaded = false
     @State private var downloading = false
+    /// Chapters settled and chapters being fetched, while a download runs.
+    @State private var downloadProgress: (Int, Int)?
 
     @MainActor private var candidates: [NovelChapter] { model.displayChapters.filter { !$0.isVolume } }
+    /// The chapters Select All can tick: the candidates not already on disk.
+    @MainActor private var selectable: Set<Int> { Set(candidates.map(\.index)).subtracting(offline) }
+    /// Whether every selectable chapter is ticked: the one button then offers Deselect All (#4247).
+    @MainActor private var allSelected: Bool { !selectable.isEmpty && selected.isSuperset(of: selectable) }
+    /// The ticked chapters not yet on disk: what the Download button counts and submits (#4247).
+    @MainActor private var toDownload: Set<Int> { selected.intersection(selectable) }
 
     var body: some View {
         VStack(spacing: 0) {
+            // Cancel at the top left, as the issue asked; the title stays centred over the sheet.
             HStack {
-                Text(L10n.text("Select Chapters to Download")).font(.headline)
+                Button(L10n.text("Cancel"), action: close)
                 Spacer(minLength: 8)
-                Button(L10n.text("Done"), action: close)
             }
+            .overlay { Text(L10n.text("Select Chapters to Download")).font(.headline) }
             .padding(.horizontal, 16).padding(.vertical, 10)
-            HStack(spacing: 16) {
-                Button(L10n.text("Select All")) { selected = Set(candidates.map(\.index)).subtracting(offline) }
-                Button(L10n.text("Deselect All")) { selected = [] }
-                Spacer(minLength: 8)
-                Text(L10n.text("Offline: %lld", offline.count)).font(.caption).opacity(0.6)
-            }
-            .padding(.horizontal, 16).padding(.bottom, 8)
             Divider()
+            if downloading, let downloadProgress, downloadProgress.1 > 0 {
+                VStack(spacing: 4) {
+                    ProgressView(value: Double(downloadProgress.0), total: Double(downloadProgress.1))
+                    Text(L10n.text("Downloading… %@ of %@", "\(downloadProgress.0)", "\(downloadProgress.1)"))
+                        .font(.caption).opacity(0.6)
+                }
+                .padding(.horizontal, 16).padding(.bottom, 8)
+                .accessibilityElement(children: .combine)
+            }
             List(candidates) { chapter in
                 row(chapter)
                     #if !os(tvOS)
@@ -943,24 +1030,46 @@ struct NovelDownloadSheet: View {
             }
             .listStyle(.plain)
             Divider()
-            HStack {
-                Button(L10n.text("Cancel"), action: close)
-                Spacer(minLength: 16)
+            HStack(spacing: 12) {
+                // One button toggles between Select All and Deselect All (#4247): the rows tick chapters too,
+                // so two buttons for the same choice took room without adding anything.
+                Button(L10n.text(allSelected ? "Deselect All" : "Select All")) {
+                    selected = allSelected ? [] : selectable
+                }
+                .disabled(selectable.isEmpty || !offlineLoaded)
+                .accessibilityIdentifier("novel.download.selectAll")
+                Spacer(minLength: 8)
+                Text(L10n.text("Offline: %lld", offline.count)).font(.caption).opacity(0.6)
                 Button { download() } label: {
                     if downloading {
-                        ProgressView().appControlSize(.small)
+                        ProgressView().appControlSize(.small).tint(Brand.onAccent)
                     } else {
-                        Text(L10n.text("Download %lld Chapters", selected.count))
+                        // The sheet's text colour is the reader's: on the prominent button's accent fill
+                        // it can be the same darkness as the fill, so the label takes the on-accent colour.
+                        Text(L10n.text("Download %lld Chapters", toDownload.count)).foregroundStyle(Brand.onAccent)
                     }
                 }
-                .disabled(downloading || selected.isEmpty)
+                .disabled(downloading || toDownload.isEmpty || !offlineLoaded)
                 .buttonStyle(.borderedProminent)
+                .tint(Brand.accent)
             }
             .padding(16)
         }
         .background(colors.background)
         .foregroundStyle(colors.text)
-        .task(id: candidates.count) { offline = await savedChapters() }
+        .task(id: candidates.count) { await loadOffline() }
+    }
+
+    /// Notes which chapters are on disk and drops them from the selection (#4247): the read is asynchronous, so
+    /// Select All and Download wait for it (`offlineLoaded`), and a scan replaced by a newer one leaves the state
+    /// to that one.
+    @MainActor private func loadOffline() async {
+        offlineLoaded = false
+        let saved = await savedChapters()
+        guard !Task.isCancelled else { return }
+        offline = saved
+        selected.formIntersection(selectable)
+        offlineLoaded = true
     }
 
     @MainActor private func row(_ chapter: NovelChapter) -> some View {
@@ -998,15 +1107,23 @@ struct NovelDownloadSheet: View {
     }
 
     @MainActor private func download() {
-        guard !downloading, !selected.isEmpty else { return }
+        let indexes = Array(toDownload).sorted()
+        guard offlineLoaded, !downloading, !indexes.isEmpty else { return }
         downloading = true
-        let book = model.book, chapters = model.displayChapters, indexes = Array(selected).sorted()
+        downloadProgress = (0, indexes.count)
+        let book = model.book, chapters = model.displayChapters
         Task { @MainActor in
-            _ = await NovelBooks.shared.downloadChapters(book, chapters: chapters, indexes)
+            await NovelStore.shared.trackDownload(name: book.name) { report in
+                _ = await NovelBooks.shared.downloadChapters(book, chapters: chapters, indexes) { done, total in
+                    downloadProgress = (done, total)
+                    report(done, total)
+                }
+            }
             let saved = await savedChapters()
             offline = saved
-            selected.subtract(saved)
+            selected.formIntersection(selectable)
             downloading = false
+            downloadProgress = nil
         }
     }
 }

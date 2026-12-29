@@ -41,10 +41,20 @@ public enum SourceMediaKinds {
     }
 
     public static func set(_ kind: SourceMediaKind, for site: Site, origin: URL, defaults: UserDefaults = .standard) {
+        set(kind, for: [(site: site, origin: origin)], defaults: defaults)
+    }
+
+    /// Marks several sources at once, writing defaults and posting `changed` once, so adding every suggested
+    /// source doesn't refresh the music catalog once per source (#9145).
+    public static func set(_ kind: SourceMediaKind, for sources: [(site: Site, origin: URL)], defaults: UserDefaults = .standard) {
         var saved = values(defaults)
-        let id = id(site, origin: origin)
-        guard saved[id] != (kind == .automatic ? nil : kind.rawValue) else { return }
-        saved[id] = kind == .automatic ? nil : kind.rawValue
+        let value = kind == .automatic ? nil : kind.rawValue
+        var anyChange = false
+        for source in sources {
+            let id = id(source.site, origin: source.origin)
+            if saved[id] != value { saved[id] = value; anyChange = true }
+        }
+        guard anyChange else { return }
         defaults.set(saved, forKey: key)
         if defaults == .standard { cache.value = saved }
         if Thread.isMainThread { NotificationCenter.default.post(name: changed, object: nil) }
@@ -112,34 +122,138 @@ enum MusicSpiderReference {
 }
 
 /// Reading a TVBox source's videos as songs. Sources put the artist in the remarks ("周杰伦 / 林俊杰 · 网易云") or the
-/// actors, and a playlist's episodes are named "title - artist".
+/// actors, and a playlist's episodes are named "title - artist". A song's own name often carries the artist the same
+/// way ("晴天 - 周杰伦", sometimes reversed), while its remarks then hold only the length or the quality
+/// ("3:45", "无损"): read as an artist, that remark could never match a catalog, so no lyrics or cover were found
+/// for such a song (#8429).
 enum MusicSpiderItems {
     private static let artistSeparators = CharacterSet(charactersIn: "/、,，&；;")
 
+    /// Remarks that name a length, a quality or a count, never an artist.
+    private static let notArtists: Set<String> = [
+        "无损", "無損", "高品质", "高品質", "标准", "標準", "flac", "mp3", "aac", "ape", "wav", "hq", "sq", "hi-res", "hires",
+    ]
+
     static func artists(_ text: String) -> [String] {
-        let line = text.components(separatedBy: " · ").first ?? text
-        return line.components(separatedBy: artistSeparators).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        // Remarks also combine the two ("周杰伦·3:45", "3:45 · 周杰伦 · 网易云"): the artist is the first " · " segment
+        // with anything left once its lengths and qualities are out. Read whole, "周杰伦·3:45" was one bogus artist no
+        // catalog could match. A "·" without spaces is otherwise part of a name ("泰勒·斯威夫特") and stays.
+        let segments = text.components(separatedBy: " · ").map { segment in
+            segment.components(separatedBy: "·").map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && duration($0) == nil && !notArtists.contains($0.lowercased()) }
+                .joined(separator: "·")
+        }
+        guard let line = segments.first(where: { !$0.isEmpty }) else { return [] }
+        return line.components(separatedBy: artistSeparators)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && duration($0) == nil && !notArtists.contains($0.lowercased()) }
     }
+
+    /// The length remarks carry, alone ("3:45") or beside the artist ("周杰伦·3:45"); nil when
+    /// no segment of the remarks is a length.
+    static func length(inRemarks text: String) -> Double? {
+        text.components(separatedBy: "·").lazy.compactMap { duration($0) }.first
+    }
+
+    /// A length as remarks write it ("3:45", "1:02:03"), in seconds; nil for anything else.
+    static func duration(_ text: String) -> Double? {
+        let parts = text.trimmingCharacters(in: .whitespaces).split(separator: ":")
+        guard (2...3).contains(parts.count),
+              parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),
+              let seconds = parts.last.flatMap({ Double($0) }), seconds < 60 else { return nil }
+        let total = parts.dropLast().reduce(0.0) { $0 * 60 + (Double($1) ?? 0) } * 60 + seconds
+        return total > 0 ? total : nil
+    }
+
+    /// A name of the form "title - artist" (or reversed, when the credited artist says so) split into its two
+    /// halves; the name whole, with the credited artists, when it is not of that form. A version suffix
+    /// ("晴天 - Live") is part of the title, not an artist.
+    static func split(_ name: String, credited: [String]) -> (title: String, artists: [String]) {
+        let parts = name.components(separatedBy: " - ").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard parts.count >= 2, let last = parts.last, duration(last) == nil,
+              isDJ(last) || MusicMatching.tags(in: "x - " + last).isEmpty else { return (name, credited) }
+        let named = artists(last)
+        guard credited.isEmpty else {
+            // The artist is known: only a half that names them is cut ("Song - Remastered 2011" keeps its words).
+            let known = Set(credited.map(MusicMatching.normalize))
+            if known.contains(MusicMatching.normalize(parts[0])) { return (parts.dropFirst().joined(separator: " - "), credited) }
+            if named.contains(where: { known.contains(MusicMatching.normalize($0)) }) { return (parts.dropLast().joined(separator: " - "), credited) }
+            return (name, credited)
+        }
+        guard !named.isEmpty else { return (name, credited) }
+        return (parts.dropLast().joined(separator: " - "), named)
+    }
+
+    /// "DJ阿卓" is an artist, though "DJ版" is a version.
+    private static func isDJ(_ text: String) -> Bool { text.lowercased().hasPrefix("dj") && text.count > 2 && !text.hasSuffix("版") }
 
     static func track(_ video: Video, spider: MusicSpider) -> MusicTrack {
         let actors = video.credits?.filter { $0.role == .actor }.map(\.name) ?? []
+        let credited = actors.isEmpty ? artists(video.remarks) : actors
+        let (title, singers) = split(video.name.trimmingCharacters(in: .whitespacesAndNewlines), credited: credited)
         return MusicTrack(platform: .spider, songID: MusicSpiderReference.encode(["vod", spider.id, video.id]),
-                          title: video.name.trimmingCharacters(in: .whitespacesAndNewlines),
-                          artists: actors.isEmpty ? artists(video.remarks) : actors, artwork: video.poster)
+                          title: title, artists: singers, duration: length(inRemarks: video.remarks), artwork: video.poster)
     }
 
     static func track(_ episode: Episode, of video: Video, spider: MusicSpider) -> MusicTrack {
         let name = episode.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = name.components(separatedBy: " - ")
-        let title = parts.count == 2 ? parts[0] : name
+        let (title, singers) = split(name, credited: [])
         return MusicTrack(platform: .spider, songID: MusicSpiderReference.encode(["ep", spider.id, video.id, episode.flag, episode.address]),
-                          title: title, artists: parts.count == 2 ? artists(parts[1]) : [], artwork: video.poster)
+                          title: title, artists: singers, artwork: video.poster)
+    }
+
+    /// How many songs a video says it holds, when its remarks are that count alone ("歌曲9997首", "共 30 首", "120集"): a
+    /// singer, a podcaster or a playlist among a search's songs, not a song by "歌曲9997首" (#6709).
+    static func songCount(_ remarks: String) -> Int? {
+        let names = "歌曲|单曲|單曲|曲目|音乐|音樂|声音|聲音|节目|節目|作品"
+        let pattern = "^(?:共|\(names))?\\s*[:：]?\\s*\\d{1,7}\\s*(?:首|集|期)(?:\(names)|歌)?$"
+        let text = remarks.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let match = text.range(of: pattern, options: .regularExpression) else { return nil }
+        return Int(text[match].filter { $0.isASCII && $0.isNumber })
+    }
+
+    /// The video as a playlist to open, when it says it holds songs; nil for a song.
+    static func playlist(_ video: Video, spider: MusicSpider) -> MusicCollection? {
+        guard !video.isFolder, let count = songCount(video.remarks) else { return nil }
+        return MusicCollection(kind: .playlist, platform: .spider, collectionID: MusicSpiderReference.encode(["vod", spider.id, video.id]),
+                               title: video.displayName, subtitle: spider.name, artwork: video.poster, trackCount: count)
     }
 
     /// The episodes of a video's first line.
     static func firstLine(_ video: Video) -> [Episode] {
         guard let flag = video.episodes.first?.flag else { return [] }
         return video.episodes.filter { $0.flag == flag }
+    }
+}
+
+/// A source's answer to a search, asked for once while songs and playlists are looked for side by side.
+actor MusicSpiderSearches {
+    static let shared = MusicSpiderSearches()
+    private struct Search {
+        let id = UUID()
+        let task: Task<[Video], Error>
+        var waiting = 0
+    }
+    private var running: [String: Search] = [:]
+
+    func videos(_ spider: MusicSpider, query: String, page: Int) async throws -> [Video] {
+        let key = MusicSpiderReference.encode([spider.id, String(page), query])
+        var search = running[key] ?? Search(task: Task {
+            try await MusicHTTP.withTimeout(MusicSpiderCatalog.seconds) { try await spider.client.list(category: nil, query: query, page: page) }.videos
+        })
+        search.waiting += 1
+        running[key] = search
+        let id = search.id, task = search.task
+        defer { if running[key]?.id == id { running[key] = nil } }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { Task { await self.leave(key, id) } }
+    }
+
+    /// The source stops once nobody waits for its answer.
+    private func leave(_ key: String, _ id: UUID) {
+        guard running[key]?.id == id else { return }
+        running[key]?.waiting -= 1
+        if running[key]?.waiting == 0 { running.removeValue(forKey: key)?.task.cancel() }
     }
 }
 
@@ -165,12 +279,17 @@ public struct MusicSpiderCatalog: MusicCatalogSource, MusicCollectionSource, Mus
 
     /// One source's songs for `query`: its search, as on its video page.
     static func songs(_ spider: MusicSpider, query: String, page: Int = 1) async throws -> [MusicTrack] {
-        let found = try await MusicHTTP.withTimeout(seconds) { try await spider.client.list(category: nil, query: query, page: page) }
-        return found.videos.filter { !$0.isFolder }.map { MusicSpiderItems.track($0, spider: spider) }
+        try await MusicSpiderSearches.shared.videos(spider, query: query, page: page)
+            .filter { !$0.isFolder && MusicSpiderItems.songCount($0.remarks) == nil }.map { MusicSpiderItems.track($0, spider: spider) }
     }
 
-    /// Sources list songs, not albums or playlists, when searched.
-    public func searchCollections(_ query: String, kind: MusicCollection.Kind, page: Int) async throws -> [MusicCollection] { [] }
+    /// Sources list songs when searched, and some a singer, a podcaster or a playlist among them, which open as one.
+    public func searchCollections(_ query: String, kind: MusicCollection.Kind, page: Int) async throws -> [MusicCollection] {
+        guard kind == .playlist else { return [] }
+        return try await each { spider in
+            try await MusicSpiderSearches.shared.videos(spider, query: query, page: page).compactMap { MusicSpiderItems.playlist($0, spider: spider) }
+        }
+    }
 
     public func tracks(of collection: MusicCollection) async throws -> [MusicTrack] {
         guard let parts = MusicSpiderReference.decode(collection.collectionID), let spider = registry.item(parts[1]) else {
@@ -192,7 +311,7 @@ public struct MusicSpiderCatalog: MusicCatalogSource, MusicCollectionSource, Mus
             return home.videos.filter { !$0.isFolder }.prefix(MusicCollections.trackLimit).map { MusicSpiderItems.track($0, spider: spider) }
         case "vod":
             let video = try await MusicHTTP.withTimeout(Self.seconds) { try await spider.client.detail(parts[2]) }
-            return MusicSpiderItems.firstLine(video).prefix(MusicCollections.trackLimit).map { MusicSpiderItems.track($0, of: video, spider: spider) }
+            return MusicSpiderItems.firstLine(video).prefix(MusicCollections.chapterLimit).map { MusicSpiderItems.track($0, of: video, spider: spider) }
         default:
             throw MusicProviderError.noResource
         }

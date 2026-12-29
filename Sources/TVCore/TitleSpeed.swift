@@ -20,14 +20,18 @@ public enum TitleSpeed {
     }
 
     /// The speed a title starts at: its own, else the one set in Settings › Playback (1× when none is).
+    /// A fine speed remembered while fine control was on doesn't start the title once it's off — the
+    /// menus don't offer it then, so nothing showed as chosen. It stays stored for when fine returns.
     public static func start(for scope: String, defaults: UserDefaults = .standard, settings: UserDefaults = .standard) -> Float {
-        speed(for: scope, defaults: defaults) ?? PlaybackSpeed.load(defaults: settings)
+        if let own = speed(for: scope, defaults: defaults), PlaybackSpeed.isValid(own, defaults: settings) { return own }
+        return PlaybackSpeed.load(defaults: settings)
     }
 
     /// Remembers the speed picked in the player for a title. Picking the default speed forgets the title's own, so
     /// it follows Settings › Playback again.
-    public static func remember(_ speed: Float, for scope: String, defaults: UserDefaults = .standard, settings: UserDefaults = .standard) {
-        guard PlaybackSpeed.isValid(speed, defaults: settings) else { return }
+    public static func remember(_ speed: Float, for scope: String, defaults: UserDefaults = .standard, settings: UserDefaults = .standard,
+                                incognito: Incognito = .shared) {
+        guard incognito.remembers(title: scope), PlaybackSpeed.isValid(speed, defaults: settings) else { return }
         var entries = load(defaults).filter { $0.scope != scope }
         if speed != PlaybackSpeed.load(defaults: settings) { entries.insert(Entry(scope: scope, speed: speed), at: 0) }
         save(Array(entries.prefix(limit)), defaults)

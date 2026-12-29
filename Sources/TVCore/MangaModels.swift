@@ -10,11 +10,37 @@ public struct MangaComic: Codable, Hashable, Sendable, Identifiable {
     public var tags: [String]
     public var description: String
     public var stars: Double?
+    /// List identity keeps the two values separate even when either contains the shelf key's separator.
+    public struct ListID: Hashable, Sendable {
+        let source: String
+        let id: String
+    }
+    public var listID: ListID { ListID(source: sourceKey, id: id) }
     public var identity: String { sourceKey + "@" + id }
+    /// A spider may put its session port in the comic ID as well as the cover.
+    public var carriesPythonProxy: Bool { id.contains("/py-proxy") || cover.contains("/py-proxy") }
 
     public init(id: String, sourceKey: String, title: String, subtitle: String = "", cover: String = "", tags: [String] = [], description: String = "", stars: Double? = nil) {
         self.id = id; self.sourceKey = sourceKey; self.title = title; self.subtitle = subtitle; self.cover = cover
         self.tags = tags; self.description = description; self.stars = stars
+    }
+
+    /// Whether every word typed is in the title, the subtitle (often the author) or a tag, ignoring
+    /// case and width: what searching Favorites, Continue Reading and Bookmarks keeps (#4720).
+    /// A word in Traditional Chinese also finds the Simplified title a source gave it, and the other
+    /// way round, as KiokuYomi searches across both scripts: both sides are compared simplified
+    /// (`TitleMatch.normalize`, which also drops punctuation), beside the spelling as typed.
+    public func matches(_ text: String) -> Bool {
+        let words = text.split(whereSeparator: \.isWhitespace)
+        let fields = [title, subtitle] + tags
+        return words.allSatisfy { word in
+            if fields.contains(where: { $0.range(of: word, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) != nil }) {
+                return true
+            }
+            let wanted = TitleMatch.normalize(String(word))
+            guard !wanted.isEmpty else { return false }
+            return fields.contains { TitleMatch.normalize($0).contains(wanted) }
+        }
     }
 
     init?(_ value: Any?, source: String) {
@@ -40,6 +66,7 @@ public struct MangaChapterGroup: Codable, Hashable, Sendable, Identifiable {
     public var title: String
     public var chapters: [MangaChapter]
     public var id: String { title }
+    public init(title: String, chapters: [MangaChapter]) { self.title = title; self.chapters = chapters }
 }
 
 /// A comic's page (Venera's `ComicDetails`).
@@ -56,10 +83,27 @@ public struct MangaDetails: Sendable {
     public var maxPage: Int?
     public var subId: String?
     public var isFavorite: Bool?
+    /// When each chapter came out, by chapter ID, for the sources that say (a Tachiyomi extension's upload dates).
+    public var chapterDates: [String: Date] = [:]
     /// Every chapter in reading order.
     public var chapters: [MangaChapter] { groups.flatMap(\.chapters) }
+    /// Where each group ends in `chapters`: groups are often the same comic told twice (chapters and volumes, two
+    /// translations), so what is left to read is counted in one of them.
+    public var groupEnds: [Int] {
+        var end = 0
+        return groups.map { end += $0.chapters.count; return end }
+    }
     /// A one-shot comic: Venera reads it with `loadEp(id, null)`.
     public var isSingle: Bool { chapters.isEmpty }
+
+    /// Built directly, for a source that is not a Venera script (`ComicPythonSource`, `TachiyomiSource`).
+    init(comic: MangaComic, tags: [(name: String, values: [String])] = [], groups: [MangaChapterGroup] = [],
+         thumbnails: [String] = [], recommend: [MangaComic] = [], updateTime: String = "", uploader: String = "",
+         url: String = "", maxPage: Int? = nil, subId: String? = nil, isFavorite: Bool? = nil) {
+        self.comic = comic; self.tags = tags; self.groups = groups; self.thumbnails = thumbnails
+        self.recommend = recommend; self.updateTime = Self.displayDate(updateTime); self.uploader = uploader; self.url = url
+        self.maxPage = maxPage; self.subId = subId; self.isFavorite = isFavorite
+    }
 
     init(_ value: Any?, id: String, source: String) throws {
         guard let item = value as? [String: Any] else { throw TVError.unsupported(L10n.text("The source returned no details for this comic.")) }
@@ -83,7 +127,7 @@ public struct MangaDetails: Sendable {
         self.groups = flat.isEmpty ? groups : [MangaChapterGroup(title: "", chapters: flat)]
         thumbnails = MangaValue.strings(item["thumbnails"])
         recommend = MangaComic.list(item["recommend"], source: source)
-        updateTime = MangaValue.string(item["updateTime"]) ?? MangaValue.string(item["uploadTime"]) ?? ""
+        updateTime = Self.displayDate(MangaValue.string(item["updateTime"]) ?? MangaValue.string(item["uploadTime"]) ?? "")
         uploader = MangaValue.string(item["uploader"]) ?? ""
         url = MangaValue.string(item["url"]) ?? ""
         maxPage = MangaValue.int(item["maxPage"])
@@ -108,7 +152,7 @@ public struct MangaShelf: Identifiable, Sendable {
     public var title: String
     public var comics: [MangaComic]
     public var viewMore: MangaJump?
-    public var id: String { title + "\(comics.first?.id ?? "")" }
+    public var id: String { title + "\(comics.first?.identity ?? "")" }
 }
 
 /// Where a "View more" button or a tag leads (Venera's PageJumpTarget).
@@ -148,6 +192,39 @@ public struct MangaSourceInfo: Sendable {
         public var label: String
         public var choices: [(value: String, text: String)]
         public var defaultValue: String?
+        /// A multi-select's default picks, when the script gives them as a list or a JSON string.
+        public var defaultValues: [String] = []
+        /// Category names this option is limited to (`showWhen`), or kept away from
+        /// (`notShowWhen`), as Venera's category page reads them. Nil when the script
+        /// declares neither; an empty `showWhen` shows for no category, as in Venera.
+        public var showWhen: [String]? = nil
+        public var notShowWhen: [String]? = nil
+        public var isMultiSelect: Bool { type == "multi-select" }
+        /// Whether this option belongs on `category`'s page. Venera drops the ones that
+        /// do not before showing the rows and before handing `load` its options array,
+        /// so a source reading that array by position sees only the visible options.
+        public func shows(forCategory category: String) -> Bool {
+            if notShowWhen?.contains(category) == true { return false }
+            if let showWhen { return showWhen.contains(category) }
+            return true
+        }
+        /// The value `load` receives before the viewer changes anything: a select's default (or first
+        /// choice), or a multi-select's default picks as the JSON array string Venera passes.
+        public var defaultOptionValue: String {
+            if isMultiSelect { return Self.encodeMulti(defaultValues.filter { value in choices.contains { $0.value == value } }) }
+            return defaultValue ?? choices.first?.value ?? ""
+        }
+        /// A multi-select's picks as Venera hands them to `load`: a JSON string of the selected values.
+        public static func encodeMulti(_ values: [String]) -> String {
+            guard let data = try? JSONSerialization.data(withJSONObject: values),
+                  let text = String(data: data, encoding: .utf8) else { return "[]" }
+            return text
+        }
+        public static func decodeMulti(_ value: String) -> [String] {
+            guard let data = value.data(using: .utf8),
+                  let list = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return [] }
+            return list.compactMap { $0 as? String }
+        }
         public static func == (a: Option, b: Option) -> Bool { a.label == b.label && a.choices.map(\.value) == b.choices.map(\.value) }
         public func hash(into hasher: inout Hasher) { hasher.combine(label); hasher.combine(choices.map(\.value)) }
     }
@@ -181,12 +258,57 @@ public struct MangaSourceInfo: Sendable {
     public var canSignIn: Bool
     public var cookieFields: [String]
     public var signInPage: String?
+    public var hasClickTag: Bool
     public var hasImageConfig: Bool
     public var hasThumbnailConfig: Bool
     public var hasThumbnails: Bool
     public var translation: [String: String]
 
     public func text(_ key: String) -> String { translation[key] ?? key }
+
+    /// What the source calls its categories; nil when it has no name for them, or gives its own name, as many do: beside
+    /// the source's name that read as the same name twice (#9071).
+    public var ownCategoryTitle: String? {
+        guard let title = categoryTitle.map({ text($0).trimmingCharacters(in: .whitespacesAndNewlines) }), !title.isEmpty else { return nil }
+        let names = [name, text(name), key].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return names.contains { $0.localizedCaseInsensitiveCompare(title) == .orderedSame } ? nil : title
+    }
+
+    /// A stable identity per explore page, position for position with `explore`, for pins: the page's
+    /// type and raw title, which a source update that only reorders its pages keeps, unlike the index
+    /// pins used before. Pages declaring the same type and title are told apart by their order among
+    /// themselves, the only difference they have. A page the source renames is a new page to a pin.
+    public var explorePinIDs: [String] {
+        var seen: [String: Int] = [:]
+        return explore.map { page in
+            let base = page.type + "\u{1}" + page.title
+            let nth = seen[base, default: 0]
+            seen[base] = nth + 1
+            return nth == 0 ? base : base + "\u{1}\(nth)"
+        }
+    }
+
+    /// The category options that belong on `category`'s page, in script order: the rows
+    /// to show and, position for position, the values `load` receives.
+    public func visibleCategoryOptions(for category: String) -> [Option] {
+        categoryOptions.filter { $0.shows(forCategory: category) }
+    }
+
+    /// Built directly, for a source that is not a Venera script (`ComicPythonSource`, `TachiyomiSource`).
+    init(name: String, key: String, version: String, explore: [ExplorePage] = [], categoryTitle: String? = nil,
+         categoryParts: [CategoryPart] = [], categoryOptions: [Option] = [], rankingOptions: [(value: String, text: String)] = [],
+         hasCategoryComics: Bool = false, canSearch: Bool = false, searchPaged: Bool = true, searchOptions: [Option] = [],
+         settings: [Setting] = [], canSignIn: Bool = false, cookieFields: [String] = [], signInPage: String? = nil,
+         hasClickTag: Bool = false, hasImageConfig: Bool = false, hasThumbnailConfig: Bool = false, hasThumbnails: Bool = false,
+         translation: [String: String] = [:]) {
+        self.name = name; self.key = key; self.version = version; self.explore = explore
+        self.categoryTitle = categoryTitle; self.categoryParts = categoryParts; self.categoryOptions = categoryOptions
+        self.rankingOptions = rankingOptions; self.hasCategoryComics = hasCategoryComics; self.canSearch = canSearch
+        self.searchPaged = searchPaged; self.searchOptions = searchOptions; self.settings = settings
+        self.canSignIn = canSignIn; self.cookieFields = cookieFields; self.signInPage = signInPage
+        self.hasClickTag = hasClickTag; self.hasImageConfig = hasImageConfig; self.hasThumbnailConfig = hasThumbnailConfig
+        self.hasThumbnails = hasThumbnails; self.translation = translation
+    }
 
     init(_ value: Any?) throws {
         // The key becomes a file name (`<key>.js`) and a profile folder, so a key carrying a
@@ -208,7 +330,7 @@ public struct MangaSourceInfo: Sendable {
         let comics = item["categoryComics"] as? [String: Any]
         hasCategoryComics = comics != nil
         categoryOptions = Self.options(comics?["optionList"])
-        rankingOptions = MangaValue.strings((comics?["ranking"] as? [String: Any])?["options"]).map(Self.choice)
+        rankingOptions = Self.uniqueChoices(MangaValue.strings((comics?["ranking"] as? [String: Any])?["options"]).map(Self.choice))
         let search = item["search"] as? [String: Any]
         canSearch = search != nil
         searchPaged = search?["paged"] as? Bool ?? true
@@ -225,6 +347,7 @@ public struct MangaSourceInfo: Sendable {
         cookieFields = MangaValue.strings(account?["cookieFields"])
         signInPage = account.flatMap { MangaValue.string($0["webview"]) }
         let comic = item["comic"] as? [String: Any] ?? [:]
+        hasClickTag = comic["clickTag"] as? Bool ?? false
         hasImageConfig = comic["imageConfig"] as? Bool ?? false
         hasThumbnailConfig = comic["thumbnailConfig"] as? Bool ?? false
         hasThumbnails = comic["thumbnails"] as? Bool ?? false
@@ -238,8 +361,28 @@ public struct MangaSourceInfo: Sendable {
     private static func options(_ value: Any?) -> [Option] {
         (value as? [[String: Any]] ?? []).map { item in
             Option(type: MangaValue.string(item["type"]) ?? "select", label: MangaValue.string(item["label"]) ?? "",
-                   choices: MangaValue.strings(item["options"]).map(choice), defaultValue: MangaValue.string(item["default"]))
+                   choices: Self.uniqueChoices(MangaValue.strings(item["options"]).map(choice)), defaultValue: MangaValue.string(item["default"]),
+                   defaultValues: Self.defaultValues(item["default"]),
+                   showWhen: Self.categoryList(item["showWhen"]), notShowWhen: Self.categoryList(item["notShowWhen"]))
         }.filter { !$0.choices.isEmpty }
+    }
+    /// A script may list the same value twice (two labels, one value). The chips are keyed by
+    /// value in SwiftUI (`ForEach(choices, id: \.value)`), so a repeat collides there and the
+    /// selection cannot tell the rows apart either: keep the first row of each value.
+    private static func uniqueChoices(_ choices: [(value: String, text: String)]) -> [(value: String, text: String)] {
+        var seen = Set<String>()
+        return choices.filter { seen.insert($0.value).inserted }
+    }
+    /// A `showWhen`/`notShowWhen` category list, keeping "not declared" (nil) apart from
+    /// an empty list: Venera shows an empty `showWhen` for no category at all.
+    private static func categoryList(_ value: Any?) -> [String]? {
+        guard let value, !(value is NSNull) else { return nil }
+        return MangaValue.strings(value)
+    }
+    /// A multi-select default as scripts write it: a list of values, one value, or a JSON array string.
+    private static func defaultValues(_ value: Any?) -> [String] {
+        if let text = value as? String { return text.hasPrefix("[") ? Option.decodeMulti(text) : [text] }
+        return MangaValue.strings(value)
     }
 }
 

@@ -72,10 +72,10 @@ struct MusicStudioNowPlaying<Menu: View>: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 3) {
-                    MusicNowPlayingLink(.album, track: music.track) {
+                    MusicTrackLink(.album, track: music.track) {
                         Text(music.track?.title ?? "").font(.system(size: 17, weight: .semibold)).lineLimit(1)
                     }
-                    MusicNowPlayingLink(.artist, track: music.track) { Text(MusicSkinParts.byline(music.track)).lineLimit(1) }
+                    MusicBylineLinks(track: music.track)
                         .font(.system(size: 13)).foregroundStyle(Studio.grey)
                 }
                 Spacer(minLength: 16)
@@ -90,7 +90,9 @@ struct MusicStudioNowPlaying<Menu: View>: View {
                 .popover(isPresented: $showsQueue, arrowEdge: .bottom) { StudioQueue().environment(store) }
                 menu.frame(width: 36, height: 36).background { StudioKnob(diameter: 36) }
             }
-            StudioInfoTime(size: 100)
+            // Over the status line's end, so a timer starting or ending never moves the page.
+            StudioInfoTime(size: 100).frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .bottomTrailing) { StudioSleepBadge(item: music.sleepItem) }
             // The waveform takes what height the row has left, so its foot is level with the turntable's.
             StudioWaveform().frame(maxHeight: .infinity).padding(.top, 14)
         }
@@ -100,13 +102,13 @@ struct MusicStudioNowPlaying<Menu: View>: View {
     private func modes(_ music: MusicPlaybackSession) -> some View {
         let upcoming = MusicSkinParts.upcoming(music)
         return HStack(spacing: 12) {
-                modeCard(symbol: "shuffle", title: L10n.text("Shuffle"), on: music.shuffled,
+                modeCard(symbol: music.playOrder.symbol, title: music.playOrder.label, on: music.playOrder != .inOrder,
                          big: upcoming.first?.element.title ?? L10n.text("Nothing Up Next"),
                          foot: upcoming.first.map { [$0.element.artistLine, $0.element.duration.map(MusicTime.text)].compactMap { $0 }.joined(separator: " · ") } ?? "",
-                         enabled: (music.queue?.tracks.count ?? 0) > 1, open: { showsQueue = true }) { music.toggleShuffle() }
-                modeCard(symbol: music.activeRepeat.symbol, title: L10n.text("Repeat"), on: music.activeRepeat != .off,
-                         big: music.activeRepeat.label, foot: MusicCount.songs(music.queue?.tracks.count ?? 0),
-                         enabled: music.offersRepeat) { music.cycleRepeat() }
+                         enabled: music.changesPlayOrder, open: { showsQueue = true }) { music.cyclePlayOrder() }
+                modeCard(symbol: "repeat", title: L10n.text("Repeat"), on: music.activeListRepeat,
+                         big: L10n.text(music.activeListRepeat ? "Repeat All" : "Repeat Off"), foot: MusicCount.songs(music.queue?.tracks.count ?? 0),
+                         enabled: music.offersRepeat) { music.toggleListRepeat() }
         }
     }
 
@@ -344,6 +346,45 @@ private struct StudioInfoTime: View {
         }
     }
 }
+/// The Sleep Timer's time left, ticking, as the standard player's `SleepTimerBadge` in Studio's own greys (#9523); nothing
+/// while no timer runs. A tap opens the same choices, but on Apple TV it only shows: the timer is set in the transport bar.
+private struct StudioSleepBadge: View {
+    var item: SleepTimerItem
+    private var timer: SleepTimer { .shared }
+
+    var body: some View {
+        if timer.isOn {
+            #if os(tvOS)
+            label.accessibilityElement(children: .ignore)
+                .accessibilityLabel(L10n.text("Sleep Timer"))
+                .accessibilityValue(timer.status(item: item))
+            #else
+            Menu {
+                SleepTimerMenu(item: item)
+                Button(L10n.text("Turn Off Sleep Timer"), menuIcon: "xmark") { timer.cancel() }
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.text("Sleep Timer"))
+            .accessibilityValue(timer.status(item: item))
+            .accessibilityIdentifier("sleepTimer.studioBadge")
+            #endif
+        }
+    }
+
+    private var label: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            Label(timer.countdown(item: item, at: context.date), systemImage: "moon.zzz.fill")
+                .font(.system(size: 11, weight: .semibold)).monospacedDigit().lineLimit(1)
+        }
+        .foregroundStyle(Studio.ink)
+        .padding(.horizontal, 9).frame(height: 24)
+        .background { Capsule().fill(Studio.pill).overlay { Capsule().strokeBorder(Studio.pillStroke, lineWidth: 0.5) } }
+        .contentShape(Capsule())
+    }
+}
+
 #if os(iOS)
 private struct StudioPhoneTime: View {
     @Environment(Store.self) private var store
@@ -393,10 +434,13 @@ private struct StudioWaveform: View {
         let shown = dragging ?? (music.seekingTo ?? music.position)
         VStack(alignment: .leading, spacing: 0) {
             // The lyrics over the wave: the line being sung large, the ones before and after in grey.
-            MusicSkinLyrics(lines: lyricLines, before: 1, size: 13, currentSize: currentSize, lit: Studio.ink, dim: Studio.grey,
-                            empty: music.track?.displayAlbum ?? L10n.text("No Lyrics"))
-                .frame(height: lyricsHeight, alignment: .top)
-                .clipped()
+            // Apple TV can turn off lyrics entirely. Don't mount a word clock under a zero-height window.
+            if lyricLines > 0, lyricsHeight > 0 {
+                MusicSkinLyrics(lines: lyricLines, before: 1, size: 13, currentSize: currentSize, lit: Studio.ink, dim: Studio.grey,
+                                empty: music.track?.displayAlbum ?? L10n.text("No Lyrics"), timedSkin: .studio)
+                    .frame(height: lyricsHeight, alignment: .top)
+                    .clipped()
+            }
             GeometryReader { proxy in
                 let size = proxy.size
                 let grid = HeroDotGrid(box: size, pitch: Self.pitch, noiseScale: 70)
@@ -690,6 +734,9 @@ private struct StudioTurntable: View {
                     .rotationEffect(.degrees((seconds.isFinite ? seconds : 0) * Self.spin))
             }
             .frame(width: diameter, height: diameter)
+            #if os(macOS)
+            .coverLanding(cornerRadius: diameter / 2)
+            #endif
             .offset(x: place(Self.centre).x - diameter / 2, y: place(Self.centre).y - diameter / 2)
             // The grain, over the cover.
             Image("VinylNoise").resizable()
@@ -854,7 +901,10 @@ struct MusicStudioPhone<Menu: View>: View {
             VStack(spacing: 0) {
                 header(music)
                 StudioTurntable(side: Self.deck, volume: volume).padding(.top, 14)
-                StudioPhoneTime().padding(.top, 12)
+                // Above "Next song in", in the space beside the clock, so the page never moves.
+                StudioPhoneTime()
+                    .overlay(alignment: .topTrailing) { StudioSleepBadge(item: music.sleepItem) }
+                    .padding(.top, 12)
                 // The line before and the one being sung, which can take two lines.
                 StudioWaveform(lyricLines: 2, lyricsHeight: 70, currentSize: 16, minWave: 40, inset: 14, showsTimes: false)
                     .frame(height: 178)
@@ -881,10 +931,10 @@ struct MusicStudioPhone<Menu: View>: View {
         HStack(spacing: 10) {
             if let close { knob("chevron.down", label: "Close", action: close) }
             VStack(alignment: .leading, spacing: 2) {
-                MusicNowPlayingLink(.album, track: music.track) {
+                MusicTrackLink(.album, track: music.track) {
                     Text(music.track?.title ?? "").font(.system(size: 16, weight: .semibold)).lineLimit(1)
                 }
-                MusicNowPlayingLink(.artist, track: music.track) { Text(MusicSkinParts.byline(music.track)).lineLimit(1) }
+                MusicBylineLinks(track: music.track)
                     .font(.system(size: 12)).foregroundStyle(Studio.grey)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -929,10 +979,10 @@ struct MusicStudioPhone<Menu: View>: View {
     private func modes(_ music: MusicPlaybackSession) -> some View {
         let next = MusicSkinParts.upcoming(music).first?.element
         return HStack(spacing: 10) {
-            mode(symbol: "shuffle", title: L10n.text("Shuffle"), on: music.shuffled, detail: next?.title ?? L10n.text("Nothing Up Next"),
-                 enabled: (music.queue?.tracks.count ?? 0) > 1) { music.toggleShuffle() }
-            mode(symbol: music.activeRepeat.symbol, title: L10n.text("Repeat"), on: music.activeRepeat != .off,
-                 detail: music.activeRepeat.label, enabled: music.offersRepeat) { music.cycleRepeat() }
+            mode(symbol: music.playOrder.symbol, title: music.playOrder.label, on: music.playOrder != .inOrder, detail: next?.title ?? L10n.text("Nothing Up Next"),
+                 enabled: music.changesPlayOrder) { music.cyclePlayOrder() }
+            mode(symbol: "repeat", title: L10n.text("Repeat"), on: music.activeListRepeat,
+                 detail: L10n.text(music.activeListRepeat ? "Repeat All" : "Repeat Off"), enabled: music.offersRepeat) { music.toggleListRepeat() }
         }
     }
 
@@ -1005,16 +1055,17 @@ struct MusicStudioTV: View {
         return VStack(alignment: .leading, spacing: 0) {
             Text(music.track?.title ?? "").font(.system(size: 22, weight: .semibold)).lineLimit(1)
             Text(MusicSkinParts.byline(music.track)).font(.system(size: 14)).foregroundStyle(Studio.grey).lineLimit(1).padding(.top, 3)
-            StudioInfoTime(size: 96, topPadding: 6)
+            StudioInfoTime(size: 96, topPadding: 6).frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .bottomTrailing) { StudioSleepBadge(item: music.sleepItem) }
             StudioWaveform(lyricLines: showsLyrics ? 3 : 0, lyricsHeight: showsLyrics ? 92 : 0, currentSize: 19, minWave: 70, inset: 18, showsTimes: false)
                 .frame(height: 210)
                 .padding(.top, 14)
             HStack(spacing: 12) {
-                modeCard(symbol: "shuffle", title: L10n.text("Shuffle"), on: music.shuffled,
+                modeCard(symbol: music.playOrder.symbol, title: music.playOrder.label, on: music.playOrder != .inOrder,
                          big: upcoming.first?.element.title ?? L10n.text("Nothing Up Next"),
                          foot: upcoming.first?.element.artistLine ?? "")
-                modeCard(symbol: music.activeRepeat.symbol, title: L10n.text("Repeat"), on: music.activeRepeat != .off,
-                         big: music.activeRepeat.label, foot: MusicCount.songs(music.queue?.tracks.count ?? 0))
+                modeCard(symbol: "repeat", title: L10n.text("Repeat"), on: music.activeListRepeat,
+                         big: L10n.text(music.activeListRepeat ? "Repeat All" : "Repeat Off"), foot: MusicCount.songs(music.queue?.tracks.count ?? 0))
             }
             .frame(height: 92)
             .padding(.top, 14)

@@ -9,7 +9,13 @@ import Foundation
 /// may clear it too. A song saved for offline (`MusicDownloadLibrary`), a song of the listener's own server or folder
 /// and a source's episode are never kept here; nor is a stream that isn't one whole file (a playlist).
 @MainActor public final class MusicSongCache {
-    public static let shared = MusicSongCache()
+    public static let shared: MusicSongCache = {
+        let cache = MusicSongCache()
+        cache.changed = { MusicEnhancer.shared.wake() }
+        return cache
+    }()
+    /// A song was kept, or one here played again: Music Enhance looks for work.
+    private var changed: (() -> Void)?
     /// The most the songs may take, in megabytes; 0 keeps none.
     public static let limitKey = "musicSongCacheMegabytes"
     public static let defaultMegabytes = 1024
@@ -27,6 +33,26 @@ import Foundation
         var size: Int64
         /// When it last played: the oldest go first.
         var used: Date
+        /// When the channels were asked for lossless and this lossy file was the best they had; nil when lossless wasn't
+        /// asked for, and in entries saved before this was kept.
+        var bestLossy: Date? = nil
+        /// Its enhanced copy beside it (`MusicEnhancer`), and that file's size.
+        var enhanced: String? = nil
+        var enhancedSize: Int64? = nil
+
+        var files: [String] { [file, enhanced].compactMap { $0 } }
+        var total: Int64 { size + (enhancedSize ?? 0) }
+    }
+
+    /// How long a lossy copy stands in for lossless after the channels had none: until then playing the song again
+    /// starts at once instead of asking every channel again (#7855); after it they are asked once more.
+    static let bestLossyLasts: TimeInterval = 7 * 86400
+
+    /// Whether the kept file is good enough for `preference`.
+    private static func serves(_ entry: Entry, _ preference: MusicQualityPreference, now: Date = Date()) -> Bool {
+        guard preference.wantsLossless, !entry.probe.format.isLossless else { return true }
+        guard preference == .losslessPreferred, let found = entry.bestLossy else { return false }
+        return now.timeIntervalSince(found) < bestLossyLasts
     }
 
     public nonisolated static var defaultRoot: URL { URL.cachesDirectory.appending(path: "YingxiaMusic-v1", directoryHint: .isDirectory) }
@@ -64,36 +90,47 @@ import Foundation
     }
 
     /// Bytes the kept songs take.
-    public var size: Int64 { entries.values.reduce(0) { $0 + $1.size } }
+    public var size: Int64 { entries.values.reduce(0) { $0 + $1.total } }
     public var count: Int { entries.count }
 
     /// The kept song as its channel, when it is here and good enough for `preference`: a lossy copy doesn't stand in
-    /// for lossless the listener asked for unless `anyQuality` (no channel could play it, as when offline).
+    /// for lossless the listener asked for unless the channels had nothing better lately (`bestLossy`), or `anyQuality`
+    /// (no channel could play it, as when offline).
     public func selection(for track: MusicTrack, preference: MusicQualityPreference, anyQuality: Bool = false) -> MusicPlaybackSelection? {
         guard let entry = entries[track.id] else { return nil }
         let file = root.appending(path: entry.file)
         guard FileManager.default.fileExists(atPath: file.path) else {
+            removeFiles(of: entry)
             entries[track.id] = nil
             save()
             return nil
         }
-        guard anyQuality || !preference.wantsLossless || entry.probe.format.isLossless else { return nil }
+        guard anyQuality || Self.serves(entry, preference) else { return nil }
         entries[track.id]?.used = Date()
         save()
-        return MusicPlaybackSelection(track: track, candidate: entry.candidate, stream: ResolvedMusicStream(url: file), probe: entry.probe,
+        let copy = usesEnhanced() ? entry.enhanced.map { root.appending(path: $0) } : nil
+        let played = copy.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil } ?? file
+        return MusicPlaybackSelection(track: track, candidate: entry.candidate, stream: ResolvedMusicStream(url: played), probe: entry.probe,
                                       degraded: preference.wantsLossless && !entry.probe.format.isLossless, attempts: [], untried: [])
     }
 
     /// Whether `selection(for:preference:)` has the song, without counting it as played.
     public func has(_ track: MusicTrack, preference: MusicQualityPreference) -> Bool {
         guard let entry = entries[track.id] else { return false }
-        return !preference.wantsLossless || entry.probe.format.isLossless
+        return Self.serves(entry, preference)
     }
 
     /// Fetches the song `selection` plays into the cache, unless it is there already, kept for offline, or not a song
     /// this cache keeps. Fails quietly: the song just isn't kept.
     public func keep(_ selection: MusicPlaybackSelection) {
+        changed?()
         let track = selection.track, id = track.id
+        // The channels had nothing better again: the copy already here stands in for lossless from now.
+        let bestLossy = selection.degraded && !selection.stream.url.isFileURL ? Date() : nil
+        if let bestLossy, let entry = entries[id], !entry.probe.format.isLossless {
+            entries[id]?.bestLossy = bestLossy
+            save()
+        }
         guard megabytes > 0, !track.isOwn, track.source == nil, job?.id != id,
               let fileExtension = selection.precacheExtension,
               entries[id] == nil || selection.probe.format.isLossless && entries[id]?.probe.format.isLossless == false,
@@ -121,10 +158,13 @@ import Foundation
                 if kept != nil { try? FileManager.default.removeItem(at: root.appending(path: name)) }
                 return
             }
-            self.entries[id] = Entry(file: name, candidate: candidate, probe: probe, size: kept, used: Date())
+            // A lossy copy the lossless one replaces, and what was made from it.
+            if let old = self.entries[id] { self.removeFiles(of: old, keeping: name) }
+            self.entries[id] = Entry(file: name, candidate: candidate, probe: probe, size: kept, used: Date(), bestLossy: bestLossy)
             self.evict()
             self.save()
             Diagnostics.shared.record(.info, "music", "song kept in the cache: \(kept >> 10) KB, \(probe.format.label)")
+            self.changed?()
         }
         job = (id, task)
     }
@@ -133,6 +173,16 @@ import Foundation
         var request = URLRequest(url: stream.url, timeoutInterval: 30)
         for (name, value) in stream.headers { request.setValue(value, forHTTPHeaderField: name) }
         return request
+    }
+
+    /// The listener switched `track` to `candidate`: a copy kept from another channel goes, or it would play again next
+    /// time, before the channel picked and before a download (#9948). The new one is kept once it has played a while.
+    public func replace(_ track: MusicTrack, with candidate: MusicCandidate) {
+        if job?.id == track.id { job?.task.cancel(); job = nil }
+        guard let entry = entries[track.id], entry.candidate != candidate else { return }
+        entries[track.id] = nil
+        removeFiles(of: entry)
+        save()
     }
 
     /// The song being fetched, for tests to wait on.
@@ -151,9 +201,70 @@ import Foundation
         var total = size
         guard total > limit else { return }
         for (id, entry) in entries.sorted(by: { $0.value.used < $1.value.used }) where total > limit {
-            try? FileManager.default.removeItem(at: root.appending(path: entry.file))
+            removeFiles(of: entry)
             entries[id] = nil
-            total -= entry.size
+            total -= entry.total
+        }
+        save()
+    }
+
+    private func removeFiles(of entry: Entry, keeping name: String? = nil) {
+        for file in entry.files where file != name { try? FileManager.default.removeItem(at: root.appending(path: file)) }
+    }
+
+    // MARK: Enhanced copies (#10307)
+
+    /// Whether `selection` gives the enhanced copy where there is one.
+    var usesEnhanced: () -> Bool = { MusicEnhancer.isOn }
+
+    struct Enhanceable: Sendable {
+        let id: String
+        let file: URL, target: URL
+        let bitrate: Int
+    }
+
+    /// How many songs suit it, and how many of them have their copy.
+    public var enhancement: (done: Int, of: Int) {
+        let suited = entries.values.filter { MusicEnhanceModel.suits($0.probe.format) }
+        return (suited.count { $0.enhanced != nil }, suited.count)
+    }
+
+    /// The song played last among those that suit it and have no copy, as long as one fits: a copy never pushes a song
+    /// out of the cache. A copy is lossless, about 1,000 kbps: eight times a 128 kbps song.
+    func nextToEnhance(excluding failed: Set<String>) -> Enhanceable? {
+        let room = Int64(max(0, megabytes)) << 20 - size
+        return entries.filter { id, entry in
+            guard entry.enhanced == nil, !failed.contains(id), MusicEnhanceModel.suits(entry.probe.format) else { return false }
+            return entry.size * 1000 / Int64(max(1, entry.probe.format.bitrate ?? 1)) < room
+        }
+        .max { $0.value.used < $1.value.used }
+        .map { id, entry in
+            Enhanceable(id: id, file: root.appending(path: entry.file), target: root.appending(path: Self.enhancedName(for: entry.file)),
+                        bitrate: entry.probe.format.bitrate ?? 128)
+        }
+    }
+
+    nonisolated static func enhancedName(for file: String) -> String { (file as NSString).deletingPathExtension + MusicPlaybackSelection.enhancedSuffix }
+
+    /// `song`'s copy is at its place; gone again if the song has left the cache meanwhile.
+    func enhanced(_ song: Enhanceable) {
+        guard let entry = entries[song.id], entry.file == song.file.lastPathComponent else {
+            try? FileManager.default.removeItem(at: song.target)
+            return
+        }
+        entries[song.id]?.enhanced = song.target.lastPathComponent
+        entries[song.id]?.enhancedSize = (try? FileManager.default.attributesOfItem(atPath: song.target.path)[.size] as? NSNumber)?.int64Value ?? 0
+        evict()
+        save()
+    }
+
+    /// Deletes every enhanced copy; the songs stay.
+    func removeEnhanced() {
+        for (id, entry) in entries {
+            guard let copy = entry.enhanced else { continue }
+            try? FileManager.default.removeItem(at: root.appending(path: copy))
+            entries[id]?.enhanced = nil
+            entries[id]?.enhancedSize = nil
         }
         save()
     }

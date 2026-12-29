@@ -5,7 +5,7 @@ import org.json.JSONObject;
 import java.util.List;
 
 /** Keeps one spider and its detail-dependent playback state alive across requests. */
-public final class PluginSession {
+public final class PluginSession implements HostSession {
     private final Spider spider;
     private final Throwable initializationWarning;
     private String detailID;
@@ -24,6 +24,11 @@ public final class PluginSession {
 
     public String recoverProxy(String address) throws Exception {
         return bridge == null ? null : bridge.recoverProxy(address);
+    }
+
+    public void recoverListeners() throws Exception {
+        if (bridge != null) bridge.recoverListeners();
+        CloudDriveBridge.recoverStandardPort();
     }
 
     public String directMedia(String address) throws Exception {

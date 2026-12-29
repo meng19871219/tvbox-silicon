@@ -7,7 +7,7 @@ import Observation
 /// - `.only`: just the listed ones (a whitelist). A new source waits until it is ticked.
 /// Keys are subscription-qualified, as `HiddenSources`'s.
 @MainActor @Observable public final class SearchSources {
-    public enum Mode: String, Sendable, CaseIterable { case except, only }
+    public enum Mode: String, Sendable, CaseIterable, Codable { case except, only }
 
     public private(set) var mode: Mode
     /// Left out (`.except`) or the only ones asked (`.only`), in the order they were listed.
@@ -21,6 +21,17 @@ import Observation
     @ObservationIgnored public var onChange: (@MainActor () -> Void)?
     private static let keysKey = "searchSources.keys.v1"
     private static let modeKey = "searchSources.mode.v1"
+    private static let groupsKey = "searchSources.groups.v1"
+
+    /// A named snapshot of the rule and list (#3404, #6983): the viewer keeps e.g. a 4K group and a
+    /// cloud-drive group and switches the whole scope in one tap instead of re-ticking sources.
+    public struct SavedGroup: Identifiable, Equatable, Sendable, Codable {
+        public let id: String
+        public var name: String
+        public var mode: Mode
+        public var keys: [String]
+    }
+    public private(set) var groups: [SavedGroup] = []
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -28,6 +39,10 @@ import Observation
         keys = saved
         lookup = Set(saved)
         mode = Mode(rawValue: defaults.string(forKey: Self.modeKey) ?? "") ?? .except
+        if let data = defaults.data(forKey: Self.groupsKey),
+           let saved = try? JSONDecoder().decode([SavedGroup].self, from: data) {
+            groups = saved
+        }
     }
 
     /// Whether search is narrowed at all: a whitelist always is, a blacklist once it lists a source.
@@ -76,6 +91,17 @@ import Observation
         save()
     }
 
+    /// Search just these sources (#6859): the viewer's own drives, without re-ticking every other source off.
+    /// A source added later waits until it is ticked, as under the whitelist rule.
+    public func only(_ sites: [Site], origin: URL) {
+        var seen = Set<String>()
+        let next = sites.map { key($0, origin: origin) }.filter { seen.insert($0).inserted }
+        guard mode != .only || next != keys else { return }
+        mode = .only
+        keys = next
+        save()
+    }
+
     /// Every source searched again.
     public func reset() {
         guard isLimited || mode != .except else { return }
@@ -87,9 +113,66 @@ import Observation
     /// Keys saved under a subscription's old address, moved to its new one (#982).
     public func moveOrigin(from old: URL, to new: URL) {
         let next = EpisodeSkipSettings.rescope(keys, from: old, to: new)
-        guard next != keys else { return }
+        var moved = groups
+        for index in moved.indices {
+            moved[index].keys = EpisodeSkipSettings.rescope(moved[index].keys, from: old, to: new)
+        }
+        guard next != keys || moved != groups else { return }
         keys = next
+        groups = moved
+        saveGroups()
         save()
+    }
+
+    /// Whether the current rule and list are exactly this group's, so its row can show as chosen.
+    public func isCurrent(_ group: SavedGroup) -> Bool { mode == group.mode && keys == group.keys }
+
+    /// Keeps the current ticks under a name; a group of the same name is replaced.
+    public func saveGroup(named name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if let index = groups.firstIndex(where: { $0.name == name }) {
+            groups[index].mode = mode
+            groups[index].keys = keys
+        } else {
+            groups.append(SavedGroup(id: UUID().uuidString, name: name, mode: mode, keys: keys))
+        }
+        saveGroups()
+    }
+
+    /// Switches the whole scope to a saved group in one change.
+    public func apply(_ group: SavedGroup) {
+        guard !isCurrent(group) else { return }
+        mode = group.mode
+        keys = group.keys
+        save()
+    }
+
+    /// Re-snapshots a group from the current ticks (the editor's Edit).
+    public func updateGroup(_ id: String) {
+        guard let index = groups.firstIndex(where: { $0.id == id }) else { return }
+        groups[index].mode = mode
+        groups[index].keys = keys
+        saveGroups()
+    }
+
+    public func renameGroup(_ id: String, to name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, let index = groups.firstIndex(where: { $0.id == id }) else { return }
+        groups[index].name = name
+        saveGroups()
+    }
+
+    public func deleteGroup(_ id: String) {
+        let before = groups.count
+        groups.removeAll { $0.id == id }
+        if groups.count != before { saveGroups() }
+    }
+
+    private func saveGroups() {
+        if let data = try? JSONEncoder().encode(groups) {
+            defaults.set(data, forKey: Self.groupsKey)
+        }
     }
 
     /// The saved keys, in order, as a backup keeps them.
@@ -116,5 +199,27 @@ import Observation
         defaults.set(mode.rawValue, forKey: Self.modeKey)
         revision += 1
         if notify { onChange?() }
+    }
+}
+
+extension SearchSources {
+    /// The order a search's source list is shown in (#6214): sources with results first, most results first; then
+    /// sources still waiting for their answer (`nil`), in their own order; sources that answered with nothing last.
+    /// Ties keep the order given, so the viewer's own source order and the built-in order still decide among equals.
+    /// Only the source list is ordered — the merged results (`SearchModel.matches`) keep their own order.
+    public nonisolated static func byResultCount<Element>(_ items: [Element], count: (Element) -> Int?) -> [Element] {
+        items.enumerated().sorted { lhs, rhs in
+            let leftCount = count(lhs.element), rightCount = count(rhs.element)
+            let left = (group(leftCount), leftCount ?? 0), right = (group(rightCount), rightCount ?? 0)
+            if left.0 != right.0 { return left.0 < right.0 }
+            if left.0 == 0, left.1 != right.1 { return left.1 > right.1 }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    /// 0: answered with results; 1: still waiting (`nil`); 2: answered with nothing.
+    private nonisolated static func group(_ count: Int?) -> Int {
+        guard let count else { return 1 }
+        return count > 0 ? 0 : 2
     }
 }

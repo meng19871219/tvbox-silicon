@@ -208,12 +208,24 @@ let source;
 const settingDefaults = new Map();
 // Defaults Yingxia picks over a source's own. 拷贝漫画 limits each made-up device it is sent (status 210, "Expected
 // available in N seconds"); a new device per request is the fix the open-source clients use (Venera's own switch for it,
-// venera-configs#341, is off by default; RESTful-copymanga-api always rotates). 包子漫画's default domain (bzmgcn.com) now answers a browser check (403 challenge_required);
+// venera-configs#341, is off by default; RESTful-copymanga-api always rotates). Its own API address
+// (api.copy2000.online) no longer answers (#8956); api.mangacopy.com does. 包子漫画's default domain (bzmgcn.com) now answers a browser check (403 challenge_required);
 // its listed mirrors don't, so a mirror is the default. The viewer's own choice still wins.
-const preferredDefaults = { copy_manga: { auto_clear_device_info: true }, baozi: { domains: "kukuc.co" } };
+const preferredDefaults = { copy_manga: { auto_clear_device_info: true, base_url: "api.mangacopy.com" }, baozi: { domains: "kukuc.co" } };
 const declaredDefault = (key, name, item) => preferredDefaults[key]?.[name] ?? item?.default ?? null;
 const configs = new Map();
 let nextConfig = 1;
+// The description Swift loads an image by: the request plus which callbacks the config carries.
+// `imageConfig` and the `onLoadFailed` retry answer in this same shape, so a retry config's
+// method, body, onResponse and modifyImage are not dropped on the way back.
+function describeImageConfig(id, config, fallbackUrl) {
+    const headers = {};
+    for (const [name, value] of Object.entries(config.headers || {})) if (value != null) headers[name] = String(value);
+    return { id, url: config.url ?? fallbackUrl, method: String(config.method || 'GET').toUpperCase(), headers,
+        body: requestBody(config.data, headers), onResponse: typeof config.onResponse === 'function',
+        modifyImage: typeof config.modifyImage === 'string' && config.modifyImage.trim() ? true : false,
+        onLoadFailed: typeof config.onLoadFailed === 'function' };
+}
 function lookup(path) {
     let owner, target = source;
     for (const part of path.split('.')) { owner = target; target = target?.[/^\d+$/.test(part) ? Number(part) : part]; }
@@ -223,13 +235,35 @@ function describeOptions(list) {
     return (list || []).map(item => ({ type: item.type ?? 'select', label: item.label ?? '', default: plain(item.default ?? null),
         options: (item.options || []).map(String), showWhen: item.showWhen ?? null, notShowWhen: item.notShowWhen ?? null }));
 }
+// A category part's items: its `categories`, or for a "dynamic" part what its `loader` returns (Venera builds those
+// when the page opens; a loader that throws or answers a promise leaves the part empty instead of failing the source).
+function partItems(part) {
+    if (part.type === 'dynamic' && typeof part.loader === 'function') {
+        try { const items = part.loader(); return Array.isArray(items) ? items : []; }
+        catch (error) { log(`category loader failed: ${error?.message || error}`); return []; }
+    }
+    return part.categories || [];
+}
+// Where an item leads: Venera's `target` ({page, attributes}) or the older {action, keyword, param}.
+function itemTarget(c) { return typeof c === 'object' && c ? (c.target ?? null) : null; }
+function itemIsSearch(c) { const t = itemTarget(c); return (t?.page ?? t?.action) === 'search'; }
+function itemParam(c, part) {
+    if (typeof c !== 'object' || !c) return part.groupParam ?? null;
+    const t = itemTarget(c);
+    if (itemIsSearch(c)) return t?.attributes?.keyword ?? t?.attributes?.text ?? t?.keyword ?? null;
+    return t?.attributes?.param ?? t?.param ?? c.param ?? null;
+}
 function describe() {
     const s = source, has = path => typeof lookup(path).target === 'function';
     const category = s.category ? { title: s.category.title ?? '', enableRankingPage: !!s.category.enableRankingPage,
-        parts: (s.category.parts || []).map(part => ({ name: part.name ?? '', type: part.type ?? 'fixed', itemType: part.itemType ?? 'category',
-            categories: (part.categories || []).map(c => typeof c === 'object' ? String(c.label ?? c.title ?? c.name ?? '') : String(c)),
-            categoryParams: part.categoryParams ?? (part.categories || []).map(c => typeof c === 'object' ? (c.target?.attributes?.param ?? c.param ?? null) : (part.groupParam ?? null)),
-            randomNumber: part.randomNumber ?? null })) } : null;
+        parts: (s.category.parts || []).map(part => {
+            const items = partItems(part);
+            const searches = items.length > 0 && items.every(itemIsSearch);
+            return { name: part.name ?? '', type: part.type ?? 'fixed', itemType: part.itemType ?? (searches ? 'search' : 'category'),
+                categories: items.map(c => typeof c === 'object' && c ? String(c.label ?? c.title ?? c.name ?? '') : String(c)),
+                categoryParams: part.categoryParams ?? items.map(c => itemParam(c, part)),
+                randomNumber: part.randomNumber ?? null };
+        }) } : null;
     const settings = Object.entries(s.settings || {}).map(([key, item]) => ({ key, title: item.title ?? key, type: item.type ?? 'input',
         default: plain(declaredDefault(s.key, key, item)), options: (item.options || []).map(o => ({ value: String(o.value), text: String(o.text ?? o.value) })),
         validator: item.validator ?? null, buttonText: item.buttonText ?? null }));
@@ -286,19 +320,24 @@ globalThis.__venera = {
             const id = nextConfig++;
             configs.set(id, config);
             while (configs.size > 400) configs.delete(configs.keys().next().value);
-            const headers = {};
-            for (const [name, value] of Object.entries(config.headers || {})) if (value != null) headers[name] = String(value);
-            return { value: { id, url: config.url ?? url, method: String(config.method || 'GET').toUpperCase(), headers,
-                body: requestBody(config.data, headers), onResponse: typeof config.onResponse === 'function',
-                modifyImage: typeof config.modifyImage === 'string' && config.modifyImage.trim() ? true : false,
-                onLoadFailed: typeof config.onLoadFailed === 'function' } };
+            return { value: describeImageConfig(id, config, url) };
         } catch (error) { return failure(error); }
     },
+    // Covers on a list: the address and headers to load each with. A config that asks for more than
+    // that — onResponse, modifyImage, onLoadFailed, a method or a body — is flagged `needsConfig`:
+    // its functions cannot ride along here, so Swift asks again through imageConfig when that cover
+    // actually loads and runs the whole config, the way a page does. Dropping them silently left
+    // encrypted or scrambled covers blank.
     async thumbnailHeaders(urls) {
         const out = {};
         for (const url of urls) {
             const answer = await this.imageConfig('thumbnail', url);
-            if (answer.value) { out[url] = { url: answer.value.url, headers: answer.value.headers }; configs.delete(answer.value.id); }
+            if (answer.value) {
+                const value = answer.value;
+                out[url] = { url: value.url, headers: value.headers,
+                    needsConfig: !!(value.onResponse || value.modifyImage || value.onLoadFailed || value.method !== 'GET' || value.body) };
+                configs.delete(value.id);
+            }
         }
         return { value: out };
     },
@@ -308,11 +347,15 @@ globalThis.__venera = {
             return { value: toBase64(result) };
         } catch (error) { return failure(error); }
     },
+    // The retry config replaces the old one under the same id, and answers whole — the same
+    // description `imageConfig` gives. Answering only its address and headers left Swift
+    // fetching it as a plain GET and skipping its onResponse/modifyImage, so an encrypted
+    // cover whose first address failed stayed blank after the retry.
     async onLoadFailed(id) {
         try {
             const config = await configs.get(id).onLoadFailed();
             configs.set(id, config ?? {});
-            return { value: config?.url ? { url: config.url, headers: config.headers || {} } : null };
+            return { value: config?.url ? describeImageConfig(id, config) : null };
         } catch (error) { return failure(error); }
     },
     // Runs the config's `modifyImage` script on a native image (MangaHost's image store).

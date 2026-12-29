@@ -15,9 +15,12 @@ differs in that it never encodes the picture again and does Dolby Vision Profile
 ## How the app uses it
 
 - **Which files.** Picked in the Player Engine menu (iPhone, iPad, Mac: the player's menu; Apple TV: More). Like
-  mpv, AetherEngine plays every file the app repackages (MKV and the other formats AVPlayer can't open itself);
-  HLS and MP4 that AVPlayer opens directly stay on AVPlayer. Automatic and the default are unchanged (Automatic
-  never picks AetherEngine).
+  mpv, AetherEngine plays every file the app repackages (MKV and the other formats AVPlayer can't open itself), and
+  since #7119 also what AVPlayer would open itself: an MP4 is repackaged and handed over like an MKV, and an HLS stream
+  (a drive's transcoded copy too) is read from the episode's HLS adapter on the loopback (`startStream`, where the
+  engine picks its own route). Not live TV or a replay, and not DASH (`DashStreams` exists only for AVFoundation):
+  those stay on AVPlayer, and the player says so. Automatic and the default are unchanged (Automatic never picks
+  AetherEngine but for Dolby Vision 7 FEL).
 - **Bytes.** The repackager hands over its source (`Remux.handOff`, as for mpv), and `AetherRemuxSource` gives it to
   the engine as a custom `IOReader`, so drive links, request headers, cookies, link renewal and the cloud
   read-ahead stay as they are. Each reader cursor (the engine opens more for subtitles) reads the same source.
@@ -68,15 +71,16 @@ differs in that it never encodes the picture again and does Dolby Vision Profile
   `check-weak-imports.sh` on every framework binary the app embeds with exactly that exemption
   (`ALLOW_BACKDEPLOYED_DATE=1` for YXAether only; its other checks still apply).
 - Licences: `Vendor/Aether/UPSTREAM.md` (exact tags and commits) and `Vendor/Aether/LICENSE`, `LICENSES/`, as mpv's
-  are kept in `Vendor/MPV`. AetherEngine is unmodified and dynamically linked.
-- **Optional traits.** Two of its optional, possibly patent-encumbered traits are on (`Packages/AetherBridge/
+  are kept in `Vendor/MPV`. AetherEngine carries only the changes in `Vendor/Aether/Patches` and is dynamically linked.
+- **Optional traits.** Four of its optional, possibly patent-encumbered traits are on (`Packages/AetherBridge/
   Package.swift`), for Dolby Vision profile 7 FEL (`Docs/dolby-vision-fel.md`): `DualLayerDolbyVision` (both layers
   decoded and composed on the GPU) and `DolbyVisionFelCurves` (the enhancement layer folded into the 8.1 RPU's
-  curves). The rest (TrueHD / DTS:X objects, Dolby Vision stills) stay off. AetherEngine's words: "These components
+  curves); and for object sound (`Docs/object-audio.md`): `TrueHDObjectAudio` and `DTSXObjectAudio`. The rest (Dolby
+  Vision stills) stays off. AetherEngine's words: "These components
   may be subject to third-party patent licensing; an integrator that enables one is responsible for its own
   licensing"; it recommends the curve fold rather than the composer for an app without a Dolby Vision licence (the
   composer evaluates the RPU's MMR prediction and the enhancement layer itself, "covered by live Dolby patents (the
-  MMR family runs to 2032)"). Which ship is the owner's call before a release. They add about 0.6 MB to YXAether
+  MMR family runs to 2032)"). Which ship is the owner's call before a release. The two Dolby Vision traits add about 0.6 MB to YXAether
   per iOS / tvOS slice (1.3 MB on the universal Mac one). Xcode doesn't rebuild a dependency when only its traits
   change, so `build-apple-aether.sh` keeps a DerivedData per `Package.swift`.
 

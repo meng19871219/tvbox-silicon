@@ -26,12 +26,12 @@ private final class SongStub: URLProtocol, @unchecked Sendable {
         return (MusicSongCache(root: root, defaults: defaults, session: URLSession(configuration: configuration)), root, defaults)
     }
 
-    private func selection(_ id: String, bytes: Int, codec: MusicCodec = .mp3) -> MusicPlaybackSelection {
+    private func selection(_ id: String, bytes: Int, codec: MusicCodec = .mp3, degraded: Bool = false) -> MusicPlaybackSelection {
         let track = MusicTrack(platform: .qq, songID: id, title: id, artists: ["Test"], duration: 200)
         let probe = MusicProbeResult(format: MusicAudioFormat(codec: codec), duration: 200, completeness: .complete, evidence: [.header])
         return MusicPlaybackSelection(track: track, candidate: MusicCandidate(platform: .qq, songID: id, provider: .lx),
                                       stream: ResolvedMusicStream(url: URL(string: "https://songs.invalid/\(bytes)/\(id).\(codec == .flac ? "flac" : "mp3")")!),
-                                      probe: probe, degraded: false, attempts: [], untried: [])
+                                      probe: probe, degraded: degraded, attempts: [], untried: [])
     }
 
     @Test func aPlayedSongPlaysAgainFromItsFile() async throws {
@@ -65,6 +65,55 @@ private final class SongStub: URLProtocol, @unchecked Sendable {
         await cache.fetching?.value
         #expect(cache.has(lossy.track, preference: .losslessPreferred))
         #expect(cache.size == 3000)
+    }
+
+    /// #7855: with Lossless first, a song its channels only have as MP3 was kept and then never used, so every play asked
+    /// all of them again.
+    @Test func aLossyCopyThatWasTheBestThereIsPlaysAgainAtOnce() async throws {
+        let (cache, root, _) = makeCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // Kept while lossless wasn't asked for: says nothing about what the channels have.
+        cache.keep(selection("c", bytes: 2048))
+        await cache.fetching?.value
+        let best = selection("c", bytes: 2048, degraded: true)
+        #expect(!cache.has(best.track, preference: .losslessPreferred))
+        // Asked for lossless, the channels had only this: the copy already kept is marked, not fetched again.
+        cache.keep(best)
+        #expect(cache.fetching == nil)
+        #expect(cache.has(best.track, preference: .losslessPreferred))
+        let kept = try #require(cache.selection(for: best.track, preference: .losslessPreferred))
+        #expect(kept.degraded && kept.stream.url.isFileURL)
+        #expect(cache.selection(for: best.track, preference: .losslessOnly) == nil)
+        // Playing the copy itself doesn't count as asking the channels.
+        cache.keep(kept)
+        // The mark outlives the app.
+        let reopened = MusicSongCache(root: root, defaults: UserDefaults(suiteName: "song-cache-reopen")!)
+        #expect(reopened.has(best.track, preference: .losslessPreferred))
+        // A song first kept that way has it from the start.
+        let fresh = selection("d", bytes: 1024, degraded: true)
+        cache.keep(fresh)
+        await cache.fetching?.value
+        #expect(cache.has(fresh.track, preference: .losslessPreferred))
+    }
+
+    /// #9948: the version without the singer was kept, and kept playing after the listener switched to another channel.
+    @Test func aChannelPickedByHandReplacesTheKeptCopy() async throws {
+        let (cache, root, _) = makeCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = selection("p", bytes: 2048)
+        cache.keep(first); await cache.fetching?.value
+        // The channel it came from already: the copy stays.
+        cache.replace(first.track, with: first.candidate)
+        #expect(cache.has(first.track, preference: .high))
+        let picked = MusicPlaybackSelection(track: first.track, candidate: MusicCandidate(platform: .netease, songID: "p2", provider: .lx),
+                                            stream: ResolvedMusicStream(url: URL(string: "https://songs.invalid/3000/p2.mp3")!),
+                                            probe: first.probe, degraded: false, attempts: [], untried: [])
+        cache.replace(first.track, with: picked.candidate)
+        #expect(cache.selection(for: first.track, preference: .high) == nil && cache.size == 0)
+        cache.keep(picked); await cache.fetching?.value
+        let kept = try #require(cache.selection(for: first.track, preference: .high))
+        #expect(kept.candidate == picked.candidate)
+        #expect(try Data(contentsOf: kept.stream.url).count == 3000)
     }
 
     @Test func theSongsPlayedLongestAgoMakeRoom() async throws {

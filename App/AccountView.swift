@@ -20,6 +20,11 @@ struct AccountView: View {
     @FocusState private var deletionFocused: Bool
     #endif
     @State private var showsAllPullRequests = false
+    /// The name being typed; nil shows the account's.
+    @State private var newName: String?
+    /// Why the name wasn't kept, under the field: the page's own messages are above it, out of sight while typing.
+    @State private var nameFailure: String?
+    @FocusState private var namesFocused: Bool
     @State private var appleRequest = AppleSignInRequest()
     #if DEBUG
     @MainActor private static var qaAppleWebStarted = false
@@ -30,6 +35,7 @@ struct AccountView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StoredSetting(AudienceFaces.key) private var showFaces = true
     @StoredSetting(AudienceFaces.titlePageKey) private var showOnTitlePages = true
+    @StoredSetting(MusicHotShelvesSetting.key) private var showPopularShelves = true
     #if !os(tvOS)
     /// The viewer's own picture (#4038): asked for as the reader asks for its background.
     @State private var choosingPhoto = false
@@ -44,6 +50,7 @@ struct AccountView: View {
             if let account = accounts.account {
                 cardSection(account)
                 messages
+                if account.renames == true { nameSection(account) }
                 if accounts.proAvailable, !accounts.isLifetime { redeemSection(account) }
                 #if !os(tvOS)
                 // Not on Apple TV: TestFlight invitations are opened on iPhone, iPad or Mac.
@@ -61,6 +68,12 @@ struct AccountView: View {
                 if accounts.proAvailable, account.supporter?.paid == true { supporterSection(account) }
                 if accounts.proAvailable, let leaderboard = account.leaderboard { leaderboardSection(leaderboard) }
                 if let social = account.social { sharingSection(social) }
+                #if !os(tvOS)
+                // On the profile while there is one.
+                if account.social?.sharing != true {
+                    Section { RecapCards(name: Audience.Person.me?.shownName ?? account.name).listRowInsets(EdgeInsets()).listRowBackground(Color.clear) }
+                }
+                #endif
                 if accounts.telegramLogin != nil { telegramSection } else if accounts.appleWebLogin != nil { appleWebSection } else { methodsSection(account) }
                 endSection
             } else {
@@ -68,6 +81,7 @@ struct AccountView: View {
                 SettingsGroup(title: L10n.text("Audience"), footer: L10n.text("Shows the faces of people who watched a title on Discover covers. Turn off to hide them there; a title's own page still lists who watched.") + " " + L10n.text("Turn off Show Who Watched on Title Pages to hide them on a title's own page too.")) {
                     showFacesRow
                     titlePageFacesRow
+                    popularShelvesRow
                 }
                 guideSection
                 messages
@@ -396,6 +410,62 @@ struct AccountView: View {
         identity.label.isEmpty || identity.label == "Apple" ? nil : identity.label
     }
 
+    /// The name others see (#6304, #4498): what Apple or Telegram gave until the person writes their own.
+    @ViewBuilder private func nameSection(_ account: Account) -> some View {
+        let text = Binding(get: { newName ?? account.name }, set: { newName = $0; nameFailure = nil })
+        let changed = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) != account.name && !text.wrappedValue.trimmingCharacters(in: .whitespaces).isEmpty
+        SettingsGroup(title: L10n.text("Your Name"),
+                      footer: L10n.text("Other Yingxia viewers see this name on your profile, in audiences and in rankings. Signing in again doesn't change it.")) {
+            #if os(tvOS)
+            TVSettingsField(title: L10n.text("Your Name"), text: text, prose: true)
+            if changed {
+                TVSettingsAction(title: L10n.text("Save"), busy: accounts.busy) { rename(text.wrappedValue) }
+            }
+            #else
+            HStack(spacing: 12) {
+                SettingsIcon(symbol: "pencil", tint: .gray)
+                TextField(L10n.text("Your Name"), text: text)
+                    .textFieldStyle(.plain)
+                    .autocorrectionDisabled()
+                    .focused($namesFocused)
+                    .onSubmit { if changed { rename(text.wrappedValue) } }
+                    .accessibilityIdentifier("account.name")
+                if changed {
+                    Button(L10n.text("Save")) { rename(text.wrappedValue) }
+                        .buttonStyle(.borderless).fontWeight(.semibold)
+                        .disabled(accounts.busy)
+                        .transition(.opacity)
+                        .accessibilityIdentifier("account.name.save")
+                }
+            }
+            .animation(.smooth(duration: 0.2), value: changed)
+            #endif
+            if let nameFailure {
+                Label { Text(nameFailure) } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Brand.amber) }
+                    #if os(tvOS)
+                    .font(.system(size: 26)).padding(.horizontal, 28).padding(.vertical, 12)
+                    #else
+                    .font(.callout)
+                    #endif
+                    .accessibilityIdentifier("account.name.failure")
+            }
+        }
+    }
+
+    private func rename(_ name: String) {
+        nameFailure = nil
+        Task {
+            do {
+                try await accounts.setName(name.trimmingCharacters(in: .whitespacesAndNewlines))
+                // The card above shows it at once.
+                newName = nil
+                namesFocused = false
+            } catch {
+                nameFailure = error.localizedDescription
+            }
+        }
+    }
+
     /// A code adds Pro time; in gold, the page's one way to Pro.
     @ViewBuilder private func redeemSection(_ account: Account) -> some View {
         SettingsGroup(title: L10n.text("Redeem Code"),
@@ -507,14 +577,19 @@ struct AccountView: View {
     @ViewBuilder private func sharingSection(_ social: Account.Social) -> some View {
         let sharing = Binding(get: { social.sharing }, set: { on in setSharing(on) })
         let history = Binding(get: { social.showsHistory }, set: { on in setHistoryShown(on) })
+        let shelf = Binding(get: { social.shelf == true }, set: { on in setShelfShown(on) })
         let footer = L10n.text("Titles you play that match TMDB show your name and picture in their audience on Discover. Turning this off also removes what you shared.")
+            + " " + L10n.text("Songs you play from music catalogs count toward Popular Songs on Yingxia on the Music page, with your name and picture on their covers.")
+            + " " + L10n.text("Songs, novels and comics are listed on your profile only after you turn that on. Imported files and your own servers are never shared.")
             + (social.sharing ? "\n\n" + L10n.text("People who open your profile see the titles you watched. With this off they don't, though you still show in each title's audience.") : "")
         SettingsGroup(title: L10n.text("Audience"), footer: footer + "\n\n" + L10n.text("Shows the faces of people who watched a title on Discover covers. Turn off to hide them there; a title's own page still lists who watched.") + " " + L10n.text("Turn off Show Who Watched on Title Pages to hide them on a title's own page too.")) {
             showFacesRow
             titlePageFacesRow
+            popularShelvesRow
             #if os(tvOS)
             TVSettingsToggle(title: L10n.text("Share What I Watch"), isOn: sharing)
             if social.sharing { TVSettingsToggle(title: L10n.text("Show History on My Profile"), isOn: history) }
+            if social.sharing, social.showsHistory, social.shelf != nil { TVSettingsToggle(title: L10n.text("Show Songs and Books on My Profile"), isOn: shelf) }
             if social.sharing, let id = social.id { myProfileRow(id) }
             #else
             Toggle(isOn: sharing) {
@@ -527,6 +602,13 @@ struct AccountView: View {
                 }
                 .disabled(accounts.busy)
                 .accessibilityIdentifier("account.audience.history")
+                if social.showsHistory, social.shelf != nil {
+                    Toggle(isOn: shelf) {
+                        Label { Text(L10n.text("Show Songs and Books on My Profile")) } icon: { SettingsIcon(symbol: "music.note", tint: .pink) }
+                    }
+                    .disabled(accounts.busy)
+                    .accessibilityIdentifier("account.audience.shelf")
+                }
             }
             if social.sharing, let id = social.id { myProfileRow(id) }
             #endif
@@ -557,6 +639,19 @@ struct AccountView: View {
         #endif
     }
 
+    /// Show Popular Songs and Albums: the Music page's two Popular on Yingxia shelves, on this device only (#8357).
+    @ViewBuilder private var popularShelvesRow: some View {
+        #if os(tvOS)
+        TVSettingsToggle(title: L10n.text("Show Popular Songs and Albums"), isOn: $showPopularShelves)
+            .accessibilityIdentifier("account.audience.showPopularShelves")
+        #else
+        Toggle(isOn: $showPopularShelves) {
+            Label { Text(L10n.text("Show Popular Songs and Albums")) } icon: { SettingsIcon(symbol: "music.note.list", tint: .pink) }
+        }
+        .accessibilityIdentifier("account.audience.showPopularShelves")
+        #endif
+    }
+
     /// The profile others open, as they see it, with its Share button (the link to its web page, or a picture).
     private func myProfileRow(_ id: String) -> some View {
         SettingsLinkRow(symbol: "person.crop.circle.fill", tint: .blue, title: L10n.text("View My Profile")) {
@@ -570,6 +665,14 @@ struct AccountView: View {
         notice = nil
         Task {
             do { try await accounts.setHistoryShown(shown) } catch { show(error) }
+        }
+    }
+
+    private func setShelfShown(_ shown: Bool) {
+        error = nil
+        notice = nil
+        Task {
+            do { try await accounts.setShelfShown(shown) } catch { show(error) }
         }
     }
 
@@ -667,6 +770,11 @@ struct AccountView: View {
                     .buttonStyle(.plain)
                 }
             }
+            if points.recaps != 0 {
+                SettingsGroup {
+                    pointsRow(symbol: "square.and.arrow.up", tint: .blue, title: L10n.text("Year in Review Shared"), rule: L10n.text("+%lld a year, when someone opens your link", rules.recapOpened), earned: points.recaps)
+                }
+            }
             if points.adjusted != 0 {
                 SettingsGroup {
                     pointsRow(symbol: "slider.horizontal.3", tint: .gray, title: L10n.text("Set by the Developer"), rule: nil, earned: points.adjusted)
@@ -693,6 +801,9 @@ struct AccountView: View {
                 pointsRow(symbol: "arrow.triangle.merge", tint: .purple, title: L10n.text("Merged Pull Requests"),
                           rule: L10n.text("+%lld each, less for easy ones · %lld merged", rules.pullRequest, points.merged),
                           earned: points.pullRequestsEarned)
+                if points.recaps != 0 {
+                    pointsRow(symbol: "square.and.arrow.up", tint: .blue, title: L10n.text("Year in Review Shared"), rule: L10n.text("+%lld a year, when someone opens your link", rules.recapOpened), earned: points.recaps)
+                }
                 if points.adjusted != 0 {
                     pointsRow(symbol: "slider.horizontal.3", tint: .gray, title: L10n.text("Set by the Developer"), rule: nil, earned: points.adjusted)
                 }
@@ -722,11 +833,12 @@ struct AccountView: View {
 
     /// Not private: `-qaPage account-feedback` (QAAccountFeedback) opens it by itself.
     func feedbackPage(_ feedback: Account.Feedback) -> some View {
-        SettingsPage(title: L10n.text("Your Feedback"), symbol: "paperplane.fill",
+        let sent = Feedback.sent().filter { $0.key != nil }
+        return SettingsPage(title: L10n.text("Your Feedback"), symbol: "paperplane.fill",
                      subtitle: L10n.text("%lld sent · %lld adopted", feedback.sent, feedback.used), glassCards: true) {
             SettingsGroup(footer: feedbackNote(feedback)) {
                 ForEach(feedback.issues) { issue in
-                    issueRow(issue)
+                    issueRow(issue, sent: sent.first { $0.number == issue.number })
                 }
             }
         }
@@ -806,20 +918,27 @@ struct AccountView: View {
         #endif
     }
 
-    @ViewBuilder private func issueRow(_ issue: Account.Feedback.Issue) -> some View {
-        let day = Date(timeIntervalSince1970: issue.sent).formatted(date: .abbreviated, time: .omitted)
+    @ViewBuilder private func issueRow(_ issue: Account.Feedback.Issue, sent: Feedback.Sent?) -> some View {
+        let day = Date(timeIntervalSince1970: issue.sent).formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: L10n.locale))
         // No title yet (GitHub not asked): the number leads, so it isn't said twice.
-        let label = SettingsRow(symbol: statusSymbol(issue.status), tint: statusTint(issue.status),
+        let label = SettingsRow(symbol: Self.statusSymbol(issue.status), tint: Self.statusTint(issue.status),
                                 title: issue.title.isEmpty ? L10n.text("Feedback #%lld", issue.number) : issue.title,
                                 subtitle: issue.title.isEmpty ? day : "#\(issue.number) · \(day)", tag: MemberTag.Kind(tier: issue.tier)) {
-            StatusPill(text: statusText(issue.status), tint: statusTint(issue.status))
+            StatusPill(text: Self.statusText(issue.status), tint: Self.statusTint(issue.status))
         }
         #if os(tvOS)
         // A page with nothing focusable strands the remote and Back leaves the app: make the row
         // focusable, as the Licenses and How Points Work pages do (TVReadingRowStyle).
         Button {} label: { label }.buttonStyle(TVReadingRowStyle())
         #else
-        if let url = URL(string: "https://github.com/jo32/tvbox-silicon/issues/\(issue.number)") {
+        if let sent {
+            DisclosureGroup {
+                AccountFeedbackThread(item: sent)
+                    .padding(.vertical, 8)
+            } label: {
+                label
+            }
+        } else if let url = URL(string: "https://github.com/jo32/tvbox-silicon/issues/\(issue.number)") {
             Link(destination: url) { label.contentShape(Rectangle()) }.buttonStyle(.plain)
         } else {
             label
@@ -827,7 +946,8 @@ struct AccountView: View {
         #endif
     }
 
-    private func statusText(_ status: String) -> String {
+    /// How a message is doing; Send Feedback lists the account's other devices' with the same words (#9435).
+    static func statusText(_ status: String) -> String {
         switch status {
         case "fixed": L10n.text("Fixed")
         case "adopted": L10n.text("Adopted")
@@ -837,7 +957,7 @@ struct AccountView: View {
         default: L10n.text("Feedback status: open")
         }
     }
-    private func statusSymbol(_ status: String) -> String {
+    static func statusSymbol(_ status: String) -> String {
         switch status {
         case "fixed", "adopted": "checkmark.circle.fill"
         case "declined", "duplicate": "minus.circle.fill"
@@ -845,7 +965,7 @@ struct AccountView: View {
         default: "circle.dotted"
         }
     }
-    private func statusTint(_ status: String) -> Color {
+    static func statusTint(_ status: String) -> Color {
         switch status {
         case "fixed", "adopted": .green
         case "declined", "duplicate", "closed": .gray

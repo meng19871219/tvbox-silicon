@@ -103,6 +103,9 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
         let (timed, plain, offset) = lines(of: lrc)
         if timed.isEmpty {
             let text = plain.filter { !$0.isEmpty }
+            // A catalog that answers with JSON credit records instead of a lyric sheet has no words to show;
+            // the raw JSON must never surface as unsynced lyrics (#8804).
+            guard !Self.isJSONPayload(text) else { return nil }
             return text.isEmpty || isPlaceholderOnly(text) ? nil
                 : MusicLyrics(lines: text.map { MusicLyricLine(time: 0, text: $0) }, synced: false, platform: platform)
         }
@@ -159,6 +162,13 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
         return !sung.isEmpty && sung.allSatisfy { placeholders.contains(normalized($0)) }
     }
 
+    /// Whether a catalog's lyric sheet is only the instrumental placeholder (#7417): the song has no words, which the
+    /// player says rather than "No Lyrics". Timed or not; credits and title lines aside.
+    public static func isInstrumentalPlaceholder(_ lrc: String) -> Bool {
+        let (timed, plain, _) = lines(of: lrc)
+        return isPlaceholderOnly(timed.isEmpty ? plain : timed.map(\.text))
+    }
+
     /// The known placeholder lines, Simplified and Traditional, without their punctuation.
     private static let placeholders: Set<String> = [
         "纯音乐", "纯音乐请欣赏", "此歌曲为没有填词的纯音乐请欣赏", "此歌曲为没有填词的纯音乐请您欣赏",
@@ -169,6 +179,19 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
         String(text.unicodeScalars.filter {
             !CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).contains($0)
         })
+    }
+
+    /// A JSON document or a run of JSON credit records, as some catalogs send for songs with no lyrics.
+    private static func isJSONPayload(_ lines: [String]) -> Bool {
+        guard let first = lines.first?.trimmingCharacters(in: .whitespaces),
+              first.hasPrefix("{") || first.hasPrefix("[") else { return false }
+        let joined = lines.joined(separator: "\n")
+        if (try? JSONSerialization.jsonObject(with: Data(joined.utf8))) != nil { return true }
+        return lines.allSatisfy { row in
+            let trimmed = row.trimmingCharacters(in: .whitespaces)
+            return (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")) &&
+                (try? JSONSerialization.jsonObject(with: Data(trimmed.utf8))) != nil
+        }
     }
 
     private static func lines(of lrc: String) -> (timed: [(time: Double, text: String)], plain: [String], offset: Double) {
@@ -195,6 +218,8 @@ public struct MusicLyrics: Hashable, Codable, Sendable {
                 end = whole.upperBound
             }
             let text = String(line[end...]).trimmingCharacters(in: .whitespaces)
+            // NetEase's credits come as JSON lines in the sheet; a song with nothing else showed them as its lyrics (#8804).
+            if text.hasPrefix(#"{"t":"#), text.contains(#""c":["#) { continue }
             if times.isEmpty { plain.append(text) } else { timed += times.map { (time: $0, text: text) } }
         }
         return (timed, plain, offset)
@@ -286,56 +311,95 @@ public protocol MusicLyricsSource: Sendable {
     var platform: MusicPlatform { get }
     /// Nil when the catalog has none for the song.
     func lyrics(songID: String) async throws -> MusicLyrics?
+    /// The lyrics, or that the catalog marks the song instrumental (#7417), or nothing.
+    func lyricsAnswer(songID: String) async throws -> MusicLyricsAnswer
+}
+
+extension MusicLyricsSource {
+    public func lyricsAnswer(songID: String) async throws -> MusicLyricsAnswer {
+        try await lyrics(songID: songID).map(MusicLyricsAnswer.lyrics) ?? .none
+    }
+}
+
+/// What a lyrics lookup found (#7417): lyrics, a song the catalog marks as having no words (its lyric sheet only the
+/// "纯音乐，请欣赏" placeholder, or NetEase's `pureMusic`), or nothing.
+public enum MusicLyricsAnswer: Equatable, Sendable {
+    case lyrics(MusicLyrics)
+    case instrumental
+    case none
+
+    public var lyrics: MusicLyrics? { if case .lyrics(let found) = self { found } else { nil } }
+    public var isInstrumental: Bool { self == .instrumental }
 }
 
 extension QQMusicCatalog: MusicLyricsSource {
-    public func lyrics(songID: String) async throws -> MusicLyrics? {
+    public func lyrics(songID: String) async throws -> MusicLyrics? { try await lyricsAnswer(songID: songID).lyrics }
+
+    public func lyricsAnswer(songID: String) async throws -> MusicLyricsAnswer {
         do {
             // The MID lookup and native download share a budget, leaving time for the LRC fallback.
-            if let native = try await MusicHTTP.withTimeout(3, { try await self.qrcLyrics(songID: songID) }) { return native }
+            if let native = try await MusicHTTP.withTimeout(3, { try await self.qrcLyrics(songID: songID) }) { return .lyrics(native) }
         } catch {
             if Task.isCancelled || MusicProviderError(error) == .cancelled { throw MusicProviderError.cancelled }
         }
         try Task.checkCancellation()
         let url = MusicHTTP.url("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg", [("songmid", songID), ("format", "json"), ("nobase64", "1")])
-        return Self.parseLyrics(try await MusicHTTP.json(transport, MusicHTTP.request(url, timeout: Self.timeout, headers: ["Referer": "https://y.qq.com/"]), timeout: Self.timeout))
+        return Self.lyricsAnswer(try await MusicHTTP.json(transport, MusicHTTP.request(url, timeout: Self.timeout, headers: ["Referer": "https://y.qq.com/"]), timeout: Self.timeout))
     }
 
-    static func parseLyrics(_ json: JSONValue) -> MusicLyrics? {
-        guard (json["retcode"]?.int ?? json["code"]?.int ?? 0) == 0, let lyric = json["lyric"]?.string else { return nil }
+    static func parseLyrics(_ json: JSONValue) -> MusicLyrics? { lyricsAnswer(json).lyrics }
+
+    static func lyricsAnswer(_ json: JSONValue) -> MusicLyricsAnswer {
+        guard (json["retcode"]?.int ?? json["code"]?.int ?? 0) == 0, let lyric = json["lyric"]?.string else { return .none }
         let translation = json["trans"]?.string.flatMap { $0.isEmpty ? nil : MusicText.entities($0) }
         let romanization = json["roma"]?.string.flatMap { $0.isEmpty ? nil : MusicText.entities($0) }
-        return MusicLyrics.parse(MusicText.entities(lyric), translation: translation, platform: .qq)?.addingRomanization(romanization)
+        let text = MusicText.entities(lyric)
+        if let found = MusicLyrics.parse(text, translation: translation, platform: .qq)?.addingRomanization(romanization) { return .lyrics(found) }
+        return MusicLyrics.isInstrumentalPlaceholder(text) ? .instrumental : .none
     }
 }
 
 extension NeteaseMusicCatalog: MusicLyricsSource {
-    public func lyrics(songID: String) async throws -> MusicLyrics? {
+    public func lyrics(songID: String) async throws -> MusicLyrics? { try await lyricsAnswer(songID: songID).lyrics }
+
+    public func lyricsAnswer(songID: String) async throws -> MusicLyricsAnswer {
+        var native = MusicLyricsAnswer.none
         do {
             // YRC is served by v1; keep time for legacy LRC within the loader's six-second deadline.
-            let native = try await MusicHTTP.withTimeout(3) {
+            native = try await MusicHTTP.withTimeout(3) {
                 let json = try await self.neteaseJSON(MusicHTTP.url("https://music.163.com/api/song/lyric/v1", [
                     ("id", songID), ("cp", "false"), ("lv", "0"), ("tv", "0"), ("rv", "0"), ("kv", "0"),
                     ("yv", "0"), ("ytv", "0"), ("yrv", "0"),
                 ]))
-                return Self.parseLyrics(json)
+                return Self.lyricsAnswer(json)
             }
-            if let native { return native }
+            if native.lyrics != nil { return native }
         } catch {
             if Task.isCancelled || MusicProviderError(error) == .cancelled { throw MusicProviderError.cancelled }
         }
         try Task.checkCancellation()
-        return Self.parseLyrics(try await neteaseJSON(MusicHTTP.url("https://music.163.com/api/song/lyric", [
+        let legacy = Self.lyricsAnswer(try await neteaseJSON(MusicHTTP.url("https://music.163.com/api/song/lyric", [
             ("id", songID), ("lv", "1"), ("tv", "1"), ("rv", "1"),
         ])))
+        return legacy == .none ? native : legacy
+    }
+
+    /// NetEase marks a song with no words `pureMusic` and sends the placeholder as its lyric sheet (#7417).
+    static func lyricsAnswer(_ json: JSONValue) -> MusicLyricsAnswer {
+        if let found = parseLyrics(json) { return .lyrics(found) }
+        if json["pureMusic"]?.string == "true" { return .instrumental }
+        let sheets = [json[path: "lrc", "lyric"]?.string, json[path: "yrc", "lyric"]?.string].compactMap { $0 }
+        return sheets.contains(where: MusicLyrics.isInstrumentalPlaceholder) ? .instrumental : .none
     }
 
     static func parseLyrics(_ json: JSONValue) -> MusicLyrics? {
         guard json["nolyric"]?.string != "true" else { return nil }
         let translation = json[path: "tlyric", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 }
         let romanization = json[path: "romalrc", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+        // A word sheet with a malformed row gives way to the plain one, which has every line; without that, its good rows show.
+        let plain = json[path: "lrc", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 }
         if let yrc = json[path: "yrc", "lyric"]?.string,
-           let timed = MusicLyrics.parseYRC(yrc, platform: .netease) {
+           let timed = MusicLyrics.parseYRC(yrc, platform: .netease, whole: plain != nil) {
             return timed.addingTranslation(json[path: "ytlrc", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? translation)
                 .addingRomanization(json[path: "yromalrc", "lyric"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? romanization)
         }
@@ -345,12 +409,41 @@ extension NeteaseMusicCatalog: MusicLyricsSource {
 }
 
 extension MusicTrack {
-    /// A spider may list only the title and artist. Use the stream length to identify the recording (#6744).
-    public func forLyrics(playbackDuration: Double?) -> MusicTrack {
-        guard ids[.spider] != nil, duration == nil, let playbackDuration,
+    /// Whether the track itself says it has no singing (#7417): its title marks an instrumental or backing-track version
+    /// (`MusicVersionTag.instrumental`), or QQ Music lists its language as instrumental. When no lyrics are found the
+    /// player says Instrumental rather than No Lyrics. Words in a title outside its version brackets prove nothing.
+    public var isInstrumental: Bool { tags.contains(.instrumental) || language == .instrumental }
+
+    /// A song only a spider source or a music extension lists: no catalog has it, so its lyrics and cover
+    /// are found by matching it against the catalogs by title and artist (#8358, #8048).
+    public var needsCatalogMatch: Bool { ids[.spider] != nil || ids[.ext] != nil }
+
+    /// Such a song with neither length nor album: nothing tells its recording from another of the same name (#9543).
+    public var matchesOnlyByName: Bool {
+        needsCatalogMatch && duration == nil && MusicMatching.normalize(album ?? "").isEmpty
+    }
+
+    /// A spider or a music extension may list only the title and artist. Use the stream length to identify
+    /// the recording (#6744).
+    public func forCatalogMatch(playbackDuration: Double?) -> MusicTrack {
+        guard needsCatalogMatch, duration == nil, let playbackDuration,
               playbackDuration.isFinite, playbackDuration > 0 else { return self }
         var copy = self
         copy.duration = playbackDuration
+        return copy
+    }
+
+    /// This song with what a catalog match adds, for the queue and Liked Songs. An extension song keeps
+    /// only its own ID and takes just the cover, length and album: catalog IDs written back would put the
+    /// catalogs' channels ahead of the extension's own (`MusicResolver.candidates`), so the song the
+    /// listener opened from the extension would stop playing from it. Other songs take the fuller copy
+    /// as before, catalogs and all (#3865).
+    public func widenedByCatalogMatch(_ wider: MusicTrack) -> MusicTrack {
+        guard ids[.ext] != nil else { return wider }
+        var copy = self
+        copy.artwork = artwork ?? wider.artwork
+        copy.duration = duration ?? wider.duration
+        copy.album = album ?? wider.album
         return copy
     }
 }
@@ -423,19 +516,27 @@ public struct MusicLyricsLoader: Sendable {
     }
 
     public func catalogLyrics(for track: MusicTrack, playing platform: MusicPlatform?) async -> MusicLyrics? {
-        guard !Task.isCancelled else { return nil }
+        await catalogAnswer(for: track, playing: platform).lyrics
+    }
+
+    /// The catalogs' lyrics as `catalogLyrics` finds them, or, when none has any, whether one marks the song instrumental
+    /// (#7417). Another catalog's real lyrics still win over one catalog's placeholder.
+    public func catalogAnswer(for track: MusicTrack, playing platform: MusicPlatform?) async -> MusicLyricsAnswer {
+        guard !Task.isCancelled else { return .none }
         var track = track
         if !sources.contains(where: { track.ids[$0.platform] != nil }), let companions, let wider = await companions.find(track) { track = wider }
         let ordered = sources.sorted { a, _ in a.platform == platform }
-        var unsynced: MusicLyrics?
+        var unsynced: MusicLyrics?, instrumental = false
         for source in ordered {
-            guard !Task.isCancelled else { return nil }
+            guard !Task.isCancelled else { return .none }
             guard let songID = track.ids[source.platform] else { continue }
-            guard let found = try? await MusicHTTP.withTimeout(6, { try await source.lyrics(songID: songID) }) else { continue }
-            guard !Task.isCancelled else { return nil }
-            if found.synced { return found }
+            guard let answer = try? await MusicHTTP.withTimeout(6, { try await source.lyricsAnswer(songID: songID) }) else { continue }
+            guard !Task.isCancelled else { return .none }
+            guard let found = answer.lyrics else { instrumental = instrumental || answer.isInstrumental; continue }
+            if found.synced { return .lyrics(found) }
             unsynced = unsynced ?? found
         }
-        return Task.isCancelled ? nil : unsynced
+        if Task.isCancelled { return .none }
+        return unsynced.map(MusicLyricsAnswer.lyrics) ?? (instrumental ? .instrumental : .none)
     }
 }

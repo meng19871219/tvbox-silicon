@@ -15,14 +15,30 @@ struct MusicNowPlayingButton: View {
                         .frame(width: 40, height: 40)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     // Bars in the label's own colour, so they stay visible on the focused white plate.
-                    Image(systemName: "waveform").symbolEffect(.variableColor.iterative, isActive: music.phase == .playing)
+                    MusicPillBars(playing: music.phase == .playing)
                     Text([track.title, track.artistLine].joined(separator: " · ")).lineLimit(1)
                 }
             }
             .glassPill()
             .accessibilityLabel(Text(L10n.text("Now Playing") + ", " + track.title))
             .padding(.bottom, 16)
+            // The whole row is the focus section, so Up from any button in the row below (Music
+            // Settings, Player Style, Import Playlist) finds this pill: a section only as wide
+            // as the pill itself was not in Up's path from Player Style, and focus landed on
+            // Import Playlist instead (#6808).
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .focusSection()
         }
+    }
+}
+
+/// The pill's bars, in the size and colours `glassPill` gives its label.
+private struct MusicPillBars: View {
+    @Environment(\.isFocused) private var focused
+    let playing: Bool
+    var body: some View {
+        if playing { PlayingWaveform(size: 26, weight: .semibold, color: focused ? .black : .white).fixedSize() }
+        else { Image(systemName: "waveform") }
     }
 }
 
@@ -135,8 +151,7 @@ private struct MusicSidebarCard: View {
                 if music.busy && !music.isPlaying {
                     ProgressView().tint(.white).scaleEffect(0.7)
                 } else {
-                    Image(systemName: "waveform").font(.system(size: 24, weight: .bold)).foregroundStyle(.white)
-                        .symbolEffect(.variableColor.iterative, isActive: true)
+                    PlayingWaveform(size: 24, weight: .bold, color: .white).fixedSize()
                 }
             }
         }

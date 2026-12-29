@@ -54,6 +54,11 @@ public struct Account: Codable, Sendable, Equatable {
         /// Pro days each adopted message gives; 0 when adopting gives none.
         public var rewardDays: Int
         public var issues: [Issue]
+        /// The account's messages that aren't among `numbers`, newest first: what its other devices sent (#9435).
+        public func issues(besides numbers: [Int]) -> [Issue] {
+            let known = Set(numbers)
+            return issues.filter { !known.contains($0.number) }.sorted { $0.sent > $1.sent }
+        }
     }
 
     /// Points (yingxia-accounts src/points.ts): what the person's help is worth, with the rules so the app can explain
@@ -72,16 +77,18 @@ public struct Account: Codable, Sendable, Equatable {
             /// An easy (small) merged pull request instead, merged from 2026-12-06 on. The app never says where "easy"
             /// ends (the server's line count), so nobody aims just past it. A server from before sends none: standard.
             public var pullRequestSmall: Int
+            /// Someone opened the page of the person's year; once for each year.
+            public var recapOpened: Int
             /// The server's own (yingxia-accounts wrangler.jsonc), for explaining points before an account or a server
             /// has sent any.
             public static let standard = Rules(daily: 1, sent: 1, sentPerDay: 3, fixed: 50, adopted: 100, pullRequest: 500,
                                                pullRequestSmall: 100)
 
             public init(daily: Int, sent: Int, sentPerDay: Int, fixed: Int, adopted: Int, pullRequest: Int,
-                        pullRequestSmall: Int) {
+                        pullRequestSmall: Int, recapOpened: Int = 10) {
                 self.daily = daily; self.sent = sent; self.sentPerDay = sentPerDay
                 self.fixed = fixed; self.adopted = adopted; self.pullRequest = pullRequest
-                self.pullRequestSmall = pullRequestSmall
+                self.pullRequestSmall = pullRequestSmall; self.recapOpened = recapOpened
             }
 
             /// A server from before fixed bugs had their own rule paid them as adopted.
@@ -94,6 +101,7 @@ public struct Account: Codable, Sendable, Equatable {
                 fixed = try values.decodeIfPresent(Int.self, forKey: .fixed) ?? adopted
                 pullRequest = try values.decode(Int.self, forKey: .pullRequest)
                 pullRequestSmall = try values.decodeIfPresent(Int.self, forKey: .pullRequestSmall) ?? Self.standard.pullRequestSmall
+                recapOpened = try values.decodeIfPresent(Int.self, forKey: .recapOpened) ?? Self.standard.recapOpened
             }
         }
         public var total: Int
@@ -111,7 +119,27 @@ public struct Account: Codable, Sendable, Equatable {
         public var pullRequestsSmall: Int
         /// Added (or taken away) by the developer.
         public var adjusted: Int
+        /// For pages of the person's years that someone opened.
+        public var recaps: Int
         public var rules: Rules
+
+        private enum CodingKeys: String, CodingKey {
+            case total, days, sent, fixed, adopted, pullRequests, pullRequestsSmall, adjusted, recaps, rules
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var values = encoder.container(keyedBy: CodingKeys.self)
+            try values.encode(total, forKey: .total)
+            try values.encode(days, forKey: .days)
+            try values.encode(sent, forKey: .sent)
+            try values.encode(fixed, forKey: .fixed)
+            try values.encode(adopted, forKey: .adopted)
+            try values.encode(pullRequests, forKey: .pullRequests)
+            try values.encode(pullRequestsSmall, forKey: .pullRequestsSmall)
+            try values.encode(adjusted + recaps, forKey: .adjusted)  // As the server sends it: the account is kept and read again.
+            try values.encode(recaps, forKey: .recaps)
+            try values.encode(rules, forKey: .rules)
+        }
 
         public init(from decoder: any Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -122,7 +150,9 @@ public struct Account: Codable, Sendable, Equatable {
             adopted = try values.decode(Int.self, forKey: .adopted)
             pullRequests = try values.decode(Int.self, forKey: .pullRequests)
             pullRequestsSmall = try values.decodeIfPresent(Int.self, forKey: .pullRequestsSmall) ?? 0
-            adjusted = try values.decode(Int.self, forKey: .adjusted)
+            recaps = try values.decodeIfPresent(Int.self, forKey: .recaps) ?? 0
+            // The server counts them in `adjusted` too, for the apps from before.
+            adjusted = try values.decode(Int.self, forKey: .adjusted) - recaps
             rules = try values.decode(Rules.self, forKey: .rules)
         }
 
@@ -178,6 +208,8 @@ public struct Account: Codable, Sendable, Equatable {
 
     /// How others see the person in a title's audience (yingxia-accounts src/social.ts); nil from a server from before.
     public var social: Social?
+    /// Whether the server lets the person choose their name (`AccountService.setName`); nil from a server from before.
+    public var renames: Bool?
 
     public struct Social: Codable, Sendable, Equatable {
         /// Their public profile's ID (`Audience.profile`, `Audience.shareURL(person:)`); it never reveals the account. Nil
@@ -190,9 +222,17 @@ public struct Account: Codable, Sendable, Equatable {
         /// Whether their profile lists what they watched (nil from a server from before: shown).
         public var history: Bool?
         public var showsHistory: Bool { history ?? true }
+        /// Whether their profile lists their songs and books: off until they turn it on. Nil from a server from before.
+        public var shelf: Bool?
     }
 
     public func has(_ provider: String) -> Bool { identities.contains { $0.provider == provider } }
+
+    /// Whether revoking Sign in with Apple in the system's Settings signs this account out here (#10080):
+    /// only when Apple is its one way in. With Telegram beside it the account stays signed in that way, and
+    /// taking the Apple identity off the account is the server's to do.
+    public var appleRevocationSignsOut: Bool { identities.map(\.provider) == ["apple"] }
+
     /// Telegram's public profile picture, when its identity has a public username.
     public var telegramAvatar: URL? {
         guard let label = identities.first(where: { $0.provider == "telegram" })?.label,
@@ -254,6 +294,8 @@ public enum AccountService {
         case testFlight(String, left: Int? = nil, changeFrom: Double? = nil)
         /// A recommendation's note refused, with the server's reason (`note_too_long`, `note_link`).
         case note(String)
+        /// A name refused, with the server's reason (`bad_name`, `name_too_long`, `name_refused`).
+        case name(String)
 
         public var errorDescription: String? {
             switch self {
@@ -291,7 +333,7 @@ public enum AccountService {
                 case "current": L10n.text("This is already your Yingxia Pro address.")
                 case "too_soon":
                     L10n.text("Your address can be changed from %@.",
-                              Date(timeIntervalSince1970: changeFrom ?? 0).formatted(date: .abbreviated, time: .omitted))
+                              Date(timeIntervalSince1970: changeFrom ?? 0).formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: L10n.locale)))
                 case "taken": L10n.text("This address is already used by another Pro account.")
                 case "wait": L10n.text("A code was just sent. Wait a minute before asking for another.")
                 case "too_many": L10n.text("Too many codes today. Try again tomorrow.")
@@ -311,6 +353,12 @@ public enum AccountService {
                 case "note_too_long": L10n.text("The note is too long. Keep it under %lld characters.", Audience.Recommendation.noteLimit)
                 case "note_link": L10n.text("Notes can't have links or web addresses.")
                 default: L10n.text("Couldn't save this recommendation.")
+                }
+            case .name(let reason):
+                switch reason {
+                case "name_too_long": L10n.text("The name is too long. Keep it under %lld characters.", AccountService.nameLimit)
+                case "name_refused": L10n.text("This name isn't allowed. Choose another.")
+                default: L10n.text("Enter a name with letters or numbers.")
                 }
             }
         }
@@ -353,10 +401,11 @@ public enum AccountService {
             request.httpBody = json
         }
         let data: Data, response: URLResponse
-        do { (data, response) = try await session.data(for: request) } catch { throw Failure.failed }
+        do { (data, response) = try await session.data(for: ServerPass.signed(request)) } catch { throw Failure.failed }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         switch status {
         case 200..<300: return (data, status)
+        case 400 where path == "v1/me/name": throw Failure.name((try? JSONDecoder().decode(ErrorBody.self, from: data))?.error ?? "")
         case 401: throw Failure.signedOut
         case 409 where (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error == "identity_taken": throw Failure.identityTaken
         case 410: throw Failure.expired
@@ -374,7 +423,7 @@ public enum AccountService {
         var request = URLRequest(url: base.appending(path: "v1/auth/apple/web"), timeoutInterval: 20)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let data: Data, response: URLResponse
-        do { (data, response) = try await URLSession.shared.data(for: request) } catch { throw Failure.failed }
+        do { (data, response) = try await URLSession.shared.data(for: ServerPass.signed(request)) } catch { throw Failure.failed }
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200: return (try? JSONDecoder().decode(AvailableBody.self, from: data))?.available ?? false
         case 404, 405: return false
@@ -448,7 +497,7 @@ public enum AccountService {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["code": code])
         let data: Data, response: URLResponse
-        do { (data, response) = try await URLSession.shared.data(for: request) } catch { throw Failure.failed }
+        do { (data, response) = try await URLSession.shared.data(for: ServerPass.signed(request)) } catch { throw Failure.failed }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 404 || status == 409, let reason = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error { throw Failure.code(reason) }
         switch status {
@@ -471,7 +520,7 @@ public enum AccountService {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["order": order])
         let data: Data, response: URLResponse
-        do { (data, response) = try await URLSession.shared.data(for: request) } catch { throw Failure.failed }
+        do { (data, response) = try await URLSession.shared.data(for: ServerPass.signed(request)) } catch { throw Failure.failed }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         switch status {
         case 200..<300:
@@ -508,7 +557,7 @@ public enum AccountService {
         request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
         request.httpBody = jpeg
         let data: Data, response: URLResponse
-        do { (data, response) = try await URLSession.shared.data(for: request) } catch { throw Failure.failed }
+        do { (data, response) = try await URLSession.shared.data(for: ServerPass.signed(request)) } catch { throw Failure.failed }
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200..<300: return try JSONDecoder().decode(SupporterBody.self, from: data).account
         case 401: throw Failure.signedOut
@@ -529,9 +578,23 @@ public enum AccountService {
         return try JSONDecoder().decode(SupporterBody.self, from: data).account
     }
 
+    /// The most characters a name may have (yingxia-accounts src/name.ts).
+    public static let nameLimit = 24
+    /// Changes the name others see; signing in with Apple or Telegram again keeps it.
+    public static func setName(_ name: String, token: String) async throws -> Account {
+        let (data, _) = try await call("v1/me/name", body: ["name": name], token: token)
+        return try JSONDecoder().decode(SupporterBody.self, from: data).account
+    }
+
     /// Whether the profile others open lists what they watched; off keeps them in audiences.
     public static func setHistoryShown(_ shown: Bool, token: String) async throws -> Account {
         let (data, _) = try await call("v1/me/sharing", json: try JSONEncoder().encode(["history": shown]), token: token)
+        return try JSONDecoder().decode(SupporterBody.self, from: data).account
+    }
+
+    /// Whether the profile lists the songs they played and the books they read; off also forgets the books.
+    public static func setShelfShown(_ shown: Bool, token: String) async throws -> Account {
+        let (data, _) = try await call("v1/me/sharing", json: try JSONEncoder().encode(["shelf": shown]), token: token)
         return try JSONDecoder().decode(SupporterBody.self, from: data).account
     }
 
@@ -555,7 +618,7 @@ public enum AccountService {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["work": work, "note": String(note.prefix(Audience.Recommendation.noteLimit))])
         let data: Data, response: URLResponse
-        do { (data, response) = try await URLSession.shared.data(for: request) } catch { throw Failure.failed }
+        do { (data, response) = try await URLSession.shared.data(for: ServerPass.signed(request)) } catch { throw Failure.failed }
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200..<300: return try JSONDecoder().decode(RecommendationBody.self, from: data).recommendation
         case 400:
@@ -592,7 +655,7 @@ public enum AccountService {
             request.httpBody = try JSONEncoder().encode(body)
         }
         let data: Data, response: URLResponse
-        do { (data, response) = try await URLSession.shared.data(for: request) } catch { throw Failure.failed }
+        do { (data, response) = try await URLSession.shared.data(for: ServerPass.signed(request)) } catch { throw Failure.failed }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if (200..<300).contains(status) { return data }
         if status == 401 { throw Failure.signedOut }

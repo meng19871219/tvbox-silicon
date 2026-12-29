@@ -5,16 +5,65 @@ import Foundation
 enum MangaHTTP {
     static let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 
+    /// Whether two addresses share an origin: scheme, host and port, with the scheme's
+    /// default port filled in.
+    static func sameOrigin(_ one: URL, _ other: URL) -> Bool {
+        func origin(_ url: URL) -> String? {
+            guard let scheme = url.scheme?.lowercased(), let host = url.host()?.lowercased() else { return nil }
+            let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : -1)
+            return "\(scheme)://\(host):\(port)"
+        }
+        guard let first = origin(one), let second = origin(other) else { return false }
+        return first == second
+    }
+
+    /// A redirect's request as it may go: on another origin it goes without the
+    /// account headers the first address was given — a Komga cover's or page's, say:
+    /// Foundation drops `Authorization` itself when the host changes, but not a
+    /// custom header like `X-API-Key`, and not on an HTTPS-to-HTTP step down to the
+    /// same host. An isolated request (`Request.isolatedCookies`) goes without
+    /// cookies on any hop.
+    static func redirected(_ request: URLRequest, from original: URL?, isolated: Bool) -> URLRequest {
+        var next = request
+        if isolated { next.setValue(nil, forHTTPHeaderField: "Cookie") }
+        if let original, let target = request.url, !sameOrigin(target, original) {
+            next.setValue(nil, forHTTPHeaderField: "Authorization")
+            next.setValue(nil, forHTTPHeaderField: "X-API-Key")
+            next.setValue(nil, forHTTPHeaderField: "Cookie")
+        }
+        return next
+    }
+
     /// Keeps cookies set by redirect responses, and sends the jar's cookies to the next address.
     private final class Redirects: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
             if let url = response.url { MangaCookieJar.shared.store(response, for: url) }
-            var next = request
+            var next = MangaHTTP.redirected(request, from: task.originalRequest?.url, isolated: false)
             if let url = request.url, let cookie = MangaCookieJar.shared.header(for: url, merging: nil) { next.setValue(cookie, forHTTPHeaderField: "Cookie") }
             completionHandler(next)
         }
     }
+
+    /// Redirects for isolated requests: the jar is neither read nor written, so a
+    /// credentialed server's images neither receive the sources' cookies nor leave
+    /// their own behind for a script to read back.
+    private final class IsolatedRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(MangaHTTP.redirected(request, from: task.originalRequest?.url, isolated: true))
+        }
+    }
+    static let isolatedSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCredentialStorage = nil
+        configuration.httpMaximumConnectionsPerHost = 6
+        configuration.timeoutIntervalForRequest = 30
+        return URLSession(configuration: configuration, delegate: IsolatedRedirects(), delegateQueue: nil)
+    }()
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
@@ -29,6 +78,11 @@ enum MangaHTTP {
         var method = "GET"
         var headers: [String: String] = [:]
         var body: Data?
+        /// No cookies either way: the shared jar's are not sent, a `Cookie` header
+        /// of its own is dropped, and what the answer sets is not kept. For images
+        /// loaded with a server account of their own (a Komga cover or page), which
+        /// must not mix with the cookies comic source scripts sign in with.
+        var isolatedCookies = false
 
         func urlRequest() -> URLRequest {
             var request = URLRequest(url: url, timeoutInterval: 30)
@@ -38,7 +92,7 @@ enum MangaHTTP {
             if !fields.keys.contains(where: { $0.lowercased() == "user-agent" }) { fields["User-Agent"] = MangaHTTP.userAgent }
             let given = fields.first { $0.key.lowercased() == "cookie" }
             if let given { fields.removeValue(forKey: given.key) }
-            if let cookie = MangaCookieJar.shared.header(for: url, merging: given?.value) { fields["Cookie"] = cookie }
+            if !isolatedCookies, let cookie = MangaCookieJar.shared.header(for: url, merging: given?.value) { fields["Cookie"] = cookie }
             for (field, value) in fields where !(field + value).contains(where: \.isNewline) {
                 // Dio sends headers as given; URLSession manages these itself.
                 if ["content-length", "host", "connection"].contains(field.lowercased()) { continue }
@@ -77,7 +131,7 @@ enum MangaHTTP {
 
     /// Image callers supply a bound; source API calls keep their existing transport policy. A bounded read stays on
     /// this session, so redirects still update the source cookie jar.
-    private static func read(_ request: URLRequest, maximumBytes: Int?) async throws -> (Data, URLResponse) {
+    private static func read(_ request: URLRequest, maximumBytes: Int?, isolated: Bool = false) async throws -> (Data, URLResponse) {
         #if DEBUG
         // `-qaMangaOffline 1`: no comic site or page answers, as in airplane mode, to check cached chapters read offline.
         if UserDefaults.standard.bool(forKey: "qaMangaOffline") {
@@ -86,18 +140,19 @@ enum MangaHTTP {
         }
         #endif
         do {
-            return try await readOnce(request, maximumBytes: maximumBytes)
+            return try await readOnce(request, maximumBytes: maximumBytes, isolated: isolated)
         } catch let error as URLError where error.code == .networkConnectionLost && ["GET", "HEAD"].contains(request.httpMethod ?? "GET") {
             // A connection the site closed while the app sat idle or in the background can still be handed out, and the
             // first requests on it fail with "The network connection was lost" (-1005): every page of a chapter opened
             // then could fail at once (#5308). The same request goes through on a new connection; asked once more, as
             // Apple advises for this error. Only requests that change nothing are repeated.
             try Task.checkCancellation()
-            return try await readOnce(request, maximumBytes: maximumBytes)
+            return try await readOnce(request, maximumBytes: maximumBytes, isolated: isolated)
         }
     }
 
-    private static func readOnce(_ request: URLRequest, maximumBytes: Int?) async throws -> (Data, URLResponse) {
+    private static func readOnce(_ request: URLRequest, maximumBytes: Int?, isolated: Bool = false) async throws -> (Data, URLResponse) {
+        let session = isolated ? isolatedSession : session
         guard let maximumBytes else { return try await session.data(for: request) }
         try Task.checkCancellation()
         return try await BoundedRead(limit: max(0, maximumBytes)).run(request, in: session)
@@ -163,23 +218,95 @@ enum MangaHTTP {
         }
     }
 
+    /// A Cloudflare check page, as the relay recognises it for Python sources, or a redirect onto one.
+    /// The relay's statuses gate every sign here too: a page that loaded (200) whose own path
+    /// merely holds the word "challenge" is not the check, and must not send the viewer through
+    /// one — solving forgets the clearance already earned for the site first.
+    static func isChallenge(_ http: HTTPURLResponse, _ data: Data) -> Bool {
+        // A redirect onto Cloudflare's own check address is one whatever its status.
+        if http.url?.path.contains("/cdn-cgi/challenge") == true { return true }
+        guard [403, 429, 503].contains(http.statusCode) else { return false }
+        if http.url?.path.contains("challenge") == true || http.value(forHTTPHeaderField: "cf-mitigated") == "challenge" { return true }
+        var fields: [String: String] = [:]
+        for (field, value) in http.allHeaderFields { fields[String(describing: field)] = String(describing: value) }
+        return CloudflareRelay.isChallenge(status: http.statusCode, headers: fields, body: data)
+    }
+
+    /// A browser check of the site's own that a request was sent on to, answered 200: MangaDex moves whoever names a
+    /// browser to `/edge/challenge`, and its page then failed to read as JSON ("unexpected token: '<'"). Only worth
+    /// asking again as a plain client; it is no Cloudflare check to solve.
+    static func movedToCheck(_ asked: URL, _ http: HTTPURLResponse) -> Bool {
+        guard let landed = http.url, landed != asked else { return false }
+        return landed.lastPathComponent == "challenge" && asked.lastPathComponent != "challenge"
+    }
+
+    /// Puts a clearance on a request: its cookies go in the jar, and the request names the User-Agent they were
+    /// issued to, since Cloudflare honours `cf_clearance` only with that agent. A ticket the source named itself
+    /// in its Cookie header gives way to the earned one.
+    static func applyClearance(_ clearance: CloudflareClearance, to request: inout Request, jar: MangaCookieJar = .shared) {
+        for key in request.headers.keys where key.lowercased() == "user-agent" { request.headers.removeValue(forKey: key) }
+        request.headers["User-Agent"] = clearance.userAgent
+        for key in request.headers.keys where key.lowercased() == "cookie" {
+            let kept = (request.headers[key] ?? "").split(separator: ";")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { part in
+                    guard let name = part.split(separator: "=", maxSplits: 1).first else { return false }
+                    return clearance.cookies[String(name)] == nil
+                }
+            if kept.isEmpty { request.headers.removeValue(forKey: key) } else { request.headers[key] = kept.joined(separator: "; ") }
+        }
+        jar.add(clearance.cookies.compactMap { name, value in
+            var properties: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: clearance.domain,
+                                                            .path: "/", .expires: clearance.expires]
+            if request.url.scheme == "https" { properties[.secure] = "TRUE" }
+            return HTTPCookie(properties: properties)
+        })
+    }
+
     private static func answer(_ request: Request, maximumBytes: Int?) async throws -> (Data, HTTPURLResponse) {
         var request = request
         if let answer = signedOutFavorite(request) { return answer }
+        // Isolated: no clearance cookies, no jar read or written, no challenge
+        // solving — the account headers it carries are its whole sign-in.
+        if request.isolatedCookies {
+            let (data, response) = try await read(request.urlRequest(), maximumBytes: maximumBytes, isolated: true)
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            return (data, http)
+        }
         let chosenAgent = request.headers.keys.contains { $0.lowercased() == "user-agent" }
-        let host = request.url.host ?? ""
-        if !chosenAgent, plainHosts.contains(host) { request.headers["User-Agent"] = plainUserAgent }
+        let host = request.url.host?.lowercased() ?? ""
+        // A clearance earned earlier (for a Python source, or a comic page before) only works with its own
+        // User-Agent, so a request to that site carries both from the start (#7926).
+        var cleared = false
+        if !host.isEmpty, let clearance = await CloudflareRelay.shared.clearance(for: host) {
+            applyClearance(clearance, to: &request)
+            cleared = true
+        }
+        if !cleared, !chosenAgent, plainHosts.contains(host) { request.headers["User-Agent"] = plainUserAgent }
         var (data, response) = try await read(request.urlRequest(), maximumBytes: maximumBytes)
         guard var http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         MangaCookieJar.shared.store(http, for: http.url ?? request.url)
-        let challenged = http.url?.path.contains("challenge") == true || http.value(forHTTPHeaderField: "cf-mitigated") == "challenge"
-        if challenged, !chosenAgent, request.headers["User-Agent"] != plainUserAgent {
+        if isChallenge(http, data) || movedToCheck(request.url, http), !cleared, !chosenAgent, request.headers["User-Agent"] != plainUserAgent {
             plainHosts.insert(host)
             request.headers["User-Agent"] = plainUserAgent
             (data, response) = try await read(request.urlRequest(), maximumBytes: maximumBytes)
             guard let retried = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
             http = retried
             MangaCookieJar.shared.store(http, for: http.url ?? request.url)
+        }
+        // Still the check: earn a clearance the way Python sources do — out of sight first, brought forward when
+        // the viewer must tap — and ask once more with it. No solver (Apple TV) or a refused check keeps the
+        // answer as it was; the relay itself holds off re-asking a site that refused (#7926).
+        if isChallenge(http, data), !host.isEmpty {
+            let page = request.method == "GET" ? request.url
+                : URL(string: (request.url.scheme ?? "https") + "://" + host + "/") ?? request.url
+            if let clearance = await CloudflareRelay.shared.solve(host: host, url: page) {
+                applyClearance(clearance, to: &request)
+                (data, response) = try await read(request.urlRequest(), maximumBytes: maximumBytes)
+                guard let retried = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                http = retried
+                MangaCookieJar.shared.store(http, for: http.url ?? request.url)
+            }
         }
         #if DEBUG
         if ProcessInfo.processInfo.environment["MANGA_HTTP_LOG"] != nil || UserDefaults.standard.bool(forKey: "qaMangaHTTPLog") {

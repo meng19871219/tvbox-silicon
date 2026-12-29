@@ -255,6 +255,10 @@ public enum TMDBMatch {
         public var otherNames: [String]? = nil
         /// Other sites' scores (IMDb, Trakt, Rotten Tomatoes…), when the Worker has them. Absent in older caches.
         public var ratings: ExternalRatings? = nil
+
+        /// A series' episodes over all its numbered seasons (#9437), those still to air included when TMDB lists them.
+        /// Specials (season 0) don't count; 0 when TMDB has no count.
+        public var totalEpisodes: Int { seasons.reduce(0) { $0 + ($1.number > 0 ? max(0, $1.episodeCount) : 0) } }
     }
 
     public struct Match: Codable, Hashable, Sendable {
@@ -284,7 +288,24 @@ public enum TMDBMatch {
     public struct Failure: LocalizedError, Equatable {
         public let code: String
         public let message: String
+        /// Today's requests are used up (the Worker's 429 "daily-limit"): when they start over. Asking again before then
+        /// doesn't help.
+        public let resetsAt: Date?
         public var errorDescription: String? { message }
+
+        public init(code: String, message: String, resetsAt: Date? = nil) {
+            self.code = code; self.message = message; self.resetsAt = resetsAt
+        }
+
+        /// A refused request, from its status and body.
+        static func http(_ status: Int, body: Data, now: Date = Date()) -> Failure {
+            struct Limit: Decodable { let error: String; let retryAfter: Double }
+            let limit = status == 429 ? try? JSONDecoder().decode(Limit.self, from: body) : nil
+            let resetsAt = limit.flatMap { $0.error == "daily-limit" ? now.addingTimeInterval($0.retryAfter) : nil }
+            return Failure(code: "http", message: "HTTP \(status)", resetsAt: resetsAt)
+        }
+        /// The status of an `http` failure ("HTTP 503"), so a busy server can be told from a missing title.
+        public var status: Int? { code == "http" ? Int(message.dropFirst("HTTP ".count)) : nil }
     }
 
     /// Asks the Worker, reporting each step; returns the final answer.
@@ -293,7 +314,8 @@ public enum TMDBMatch {
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "content-type")
         urlRequest.httpBody = try JSONEncoder().encode(request)
-        let (bytes, response) = try await session.bytes(for: urlRequest)
+        ServerPass.sign(&urlRequest)
+        let (bytes, response) = try await session.httpBytes(for: urlRequest)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else { throw Failure(code: "http", message: "HTTP \(status)") }
         progress(.starting)
@@ -338,13 +360,14 @@ public enum TMDBMatch {
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "content-type")
         urlRequest.httpBody = try? JSONEncoder().encode(Body(request: request, mediaType: type, id: id, season: season))
+        ServerPass.sign(&urlRequest)
         _ = try? await session.data(for: urlRequest)
     }
 
     private static func get<T: Decodable>(_ type: T.Type, _ url: URL, session: URLSession) async throws -> T {
-        let (data, response) = try await session.data(from: url)
+        let (data, response) = try await session.data(for: ServerPass.signed(URLRequest(url: url)))
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else { throw Failure(code: "http", message: "HTTP \(status)") }
+        guard status == 200 else { throw Failure.http(status, body: data) }
         return try JSONDecoder().decode(T.self, from: data)
     }
 
@@ -384,9 +407,8 @@ public extension TMDBMatch.Details {
         guard let season, !season.episodes.isEmpty else { return names.map { _ in nil } }
         let byNumber = Dictionary(season.episodes.map { ($0.number, $0) }, uniquingKeysWith: { first, _ in first })
         let numbers = names.map(TMDBMatch.episodeNumber)
-        let numbered = numbers.compactMap { $0 }
         // Most names carry a number, and different ones: go by them. Otherwise go by position.
-        let useNumbers = numbered.count * 10 >= names.count * 6 && Set(numbered).count * 10 >= numbered.count * 8
+        let useNumbers = Self.goesByNumber(numbers)
         // Unless two names say they are the same episode (2026-11-19 第6期上 and 第6期下): the list then holds parts or
         // cuts of episodes, not TMDB's episodes one by one, and its order lines up with none of them. Going by position
         // gave the parts other episodes' pictures, names and lengths (#1577).
@@ -408,14 +430,47 @@ public extension TMDBMatch.Details {
             return byNumber[number]
         }
     }
+
+    private static func goesByNumber(_ numbers: [Int?]) -> Bool {
+        let numbered = numbers.compactMap { $0 }
+        return numbered.count * 10 >= numbers.count * 6 && Set(numbered).count * 10 >= numbered.count * 8
+    }
+
+    /// TMDB's episode for each number the source gives its episodes, from the lines whose names line up by number (#8564).
+    /// Lines of one video hold the same episodes, so another line's 第3集 is that episode as well.
+    func numberedEpisodes(in lines: [[String]], numbering: TMDBMatch.Numbering, offset: Int = 0) -> [Int: TMDBMatch.EpisodeInfo] {
+        var result: [Int: TMDBMatch.EpisodeInfo] = [:]
+        for names in lines {
+            let numbers = names.map(TMDBMatch.episodeNumber)
+            guard Self.goesByNumber(numbers) else { continue }
+            for (number, info) in zip(numbers, episodes(for: names, numbering: numbering, offset: offset)) {
+                if let number, let info, result[number] == nil { result[number] = info }
+            }
+        }
+        return result
+    }
+
+    /// The episodes of a line none of whose names lined up, such as a drive's with each episode in two sizes, by the
+    /// numbers another line gave (`numberedEpisodes`). Only a name that says which whole episode it is: a part (第6期上) or
+    /// an extra (第1集 花絮) isn't that episode, and one marked with another season (S02E01) is another's.
+    func episodes(for names: [String], sharing known: [Int: TMDBMatch.EpisodeInfo]) -> [TMDBMatch.EpisodeInfo?] {
+        names.map { name in
+            guard !known.isEmpty, let number = TMDBMatch.wholeEpisodeNumber(name, season: season?.number) else { return nil }
+            return known[number]
+        }
+    }
 }
 
 extension TMDBMatch {
     /// The episode number in a source's episode name: after S01E, EP, E or 第, else the first number that isn't a year,
     /// a resolution (1080P, 4K), part of a word (mp4, H264, HDR10) or a frame rate (60FPS). nil when there is none.
     public static func episodeNumber(_ name: String) -> Int? {
+        // The file's own name first: the 01 and 第一季 in "04.mkv【01 第一季】" are its folder's.
+        let drive = SubtitleMatch.driveFile(name)
+        if drive.note != nil { return episodeNumber(drive.file) ?? statedEpisodeNumber(name) }
         let text = withoutSizeTag(name)
         if let stated = stated(in: text) { return stated.value }
+        if text.contains(writtenEpisode) { return nil }
         for match in text.matches(of: digitRun) {
             let digits = text[match.range]
             guard !digits.contains("."), let value = wholeNumber(digits) else { continue }
@@ -427,15 +482,33 @@ extension TMDBMatch {
             // "4KHQHDR60FPS" as 60 (#4096).
             if let before = text[..<match.range.lowerBound].last, before.isASCII, before.isLetter { continue }
             if text[match.range.upperBound...].prefix(3).lowercased() == "fps" { continue }
+            // Nor is a codec written apart: a film's "H.265" was episode 265 (#9968).
+            if (263...266).contains(value), text[..<match.range.lowerBound].contains(codecPrefix) { continue }
             if digits.count == 4, (1900...2100).contains(value) { continue }
             return value
         }
         return nil
     }
 
+    /// The episode number a picture tile should say beside the episode's title (#5087): TMDB's, where the source's own
+    /// name says none, or where TMDB's title leads (`titled`) and the name under it is a long file name, whose number
+    /// is lost in it or cut off. Nil where a short name (第1集, 01) already reads as the number.
+    public static func tileNumber(_ number: Int?, name: String, titled: Bool) -> Int? {
+        guard let number, number > 0 else { return nil }
+        let says = episodeNumber(name) != nil || name.contains(writtenEpisode)
+        return says && (!titled || name.count <= 8) ? nil : number
+    }
+
     /// The episode number a name gives after S01E, EP, E or 第 (第6期上, E06), not one that only happens to be in it.
     static func statedEpisodeNumber(_ name: String) -> Int? {
         stated(in: withoutSizeTag(name))?.value
+    }
+
+    /// `statedEpisodeNumber` for a name that is that episode, whole, of `season`; nil for a part, an extra or another season's.
+    static func wholeEpisodeNumber(_ name: String, season: Int?) -> Int? {
+        guard let number = statedEpisodeNumber(name), !name.contains(episodePart), !name.contains(episodeExtra) else { return nil }
+        if let season, let mark = name.firstMatch(of: seasonMark), Int(mark.1) != season { return nil }
+        return number
     }
 
     /// A leading size tag dropped: "[1.18GB] S01E41.mkv".
@@ -456,9 +529,18 @@ extension TMDBMatch {
 
     // Built once: a regex literal is parsed and compiled again each time it runs, and a title page numbers every one of
     // its episodes as it draws (3 s on the main thread for an iPad 6th gen on 1.7.7 (92), hang bc2947d7b767).
-    nonisolated(unsafe) private static let seasonEpisode = /[Ss]\d{1,2}\s*[Ee][Pp]?\s*(\d+)/
-    nonisolated(unsafe) private static let episodeMark = /(?:第|[Ee][Pp]?\s*)(\d+)/
-    nonisolated(unsafe) private static let digitRun = /\d+(?:\.\d+)?/
+    // [0-9], not \d: Swift's \d takes 一 and 十 too, so 第一季 read as an episode mark without a number.
+    nonisolated(unsafe) private static let seasonEpisode = /[Ss][0-9]{1,2}\s*[Ee][Pp]?\s*([0-9]+)/
+    nonisolated(unsafe) private static let episodeMark = /(?:第|[Ee][Pp]?\s*)([0-9]+)/
+    /// The H of "H.265", right before its number.
+    nonisolated(unsafe) private static let codecPrefix = /(?:^|[^A-Za-z0-9])[HhXx][ ._-]$/
+    nonisolated(unsafe) private static let digitRun = /[0-9]+(?:\.[0-9]+)?/
+    nonisolated(unsafe) private static let seasonMark = /[Ss]([0-9]{1,2})\s*[Ee]/
+    /// 第6期上, 第5期（上）, 第3集下集; not 第3集中字, whose 中 starts a word.
+    nonisolated(unsafe) private static let episodePart = /[集话話回期]\s*[（(【\[]?\s*[上中下](?:[集部篇]|(?!\p{L}))/
+    nonisolated(unsafe) private static let episodeExtra = /预告|預告|花絮|彩蛋|片花|加更|纯享|純享|抢先|搶先|抢鲜|[Tt]railer|[Pp]review/
+    /// 第三集: another number in the name isn't the episode.
+    nonisolated(unsafe) private static let writtenEpisode = /第[零〇一二两三四五六七八九十百]+[集话話回期]/
 
     /// Only whole runs of one to four digits: a date (20251220期) or a size (1.18) is not an episode.
     private static func wholeNumber(_ digits: Substring) -> Int? { digits.count <= 4 ? Int(digits) : nil }
@@ -503,7 +585,7 @@ public actor TMDBMatchStore {
     init(database: @escaping @autoclosure @Sendable () -> Database? = LookupDatabase.shared, choicesURL: URL? = nil,
          choicesDatabase: (@Sendable () -> Database?)? = nil) {
         opener = database
-        self.choicesURL = choicesURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "tmdb-choices.json")
+        self.choicesURL = choicesURL ?? URL.keptFiles.appending(path: "tmdb-choices.json")
         if let choicesDatabase {
             choicesOpener = choicesDatabase
         } else if choicesURL == nil {
@@ -514,6 +596,20 @@ public actor TMDBMatchStore {
     }
 
     public static func key(source: String, video: String) -> String { "\(source)|\(video)" }
+
+    /// The hero's own answer keeps its original key, separate from the title page's match.
+    public static func watchNowKey(for key: String) -> String { "watchnow|" + key }
+
+    /// A display-only snapshot for the hero and history cards (#8995). The user's explicit choice always wins;
+    /// so does the title page's kept match, or its recent answer that found no single work. Only then may a
+    /// card reuse the hero's already kept match, with the same expiry policy as the hero. Never performs a lookup.
+    public func watchNowMatch(for key: String, allowsHeroFallback: Bool, now: Date = Date()) -> (choice: Choice?, details: TMDBMatch.Details?) {
+        if let choice = choice(for: key) { return (choice, nil) }
+        if let details = kept(for: key)?.details { return (nil, details) }
+        guard allowsHeroFallback, answer(for: key, now: now) == nil,
+              let hero = kept(for: Self.watchNowKey(for: key)), hero.status == .matched else { return (nil, nil) }
+        return (nil, hero.details)
+    }
 
     public func answer(for key: String, now: Date = Date()) -> TMDBMatch.Answer? {
         guard let entry = entry(key) else { return nil }

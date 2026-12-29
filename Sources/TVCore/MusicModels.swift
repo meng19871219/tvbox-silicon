@@ -10,6 +10,8 @@ public enum MusicPlatform: String, Codable, Sendable, CaseIterable, Hashable {
     case spider
     /// The listener's own music: songs on their Subsonic-API servers, and files in their folders (MusicOwnLibraries.swift).
     case server, local
+    /// Audio files on the listener's drives and servers in Cloud Files (MusicCloudFiles.swift, #7896).
+    case cloud
     public var name: String {
         switch self {
         case .qq: L10n.text("QQ Music")
@@ -20,6 +22,7 @@ public enum MusicPlatform: String, Codable, Sendable, CaseIterable, Hashable {
         case .spider: L10n.text("Spider Sources")
         case .server: L10n.text("Music Server")
         case .local: L10n.text("Local Music")
+        case .cloud: L10n.text("Cloud Files")
         }
     }
 }
@@ -163,7 +166,7 @@ public enum MusicCompleteness: String, Codable, Sendable, Hashable {
 
 /// What probing a stream established, and how.
 public struct MusicProbeResult: Hashable, Codable, Sendable {
-    public enum Evidence: String, Codable, Sendable, Hashable { case header, decoder }
+    public enum Evidence: String, Codable, Sendable, Hashable { case header, decoder, playlist }
     public var format: MusicAudioFormat
     /// Seconds; nil when neither the header nor the decoder said.
     public var duration: Double?
@@ -244,10 +247,14 @@ public struct ResolvedMusicStream: Hashable, Sendable {
     public var expiresAt: Date?
     /// The service the provider says it used, when it says.
     public var upstream: String?
+    /// The length the listener's own server lists for the file (#8264), for a stream whose header doesn't say it (a
+    /// transcode the server makes as it streams). The header's own length wins when it has one.
+    public var statedDuration: Double?
     public init(url: URL, headers: [String: String] = [:], claimedQuality: String? = nil, resolvedAt: Date = Date(),
-                expiresAt: Date? = nil, upstream: String? = nil) {
+                expiresAt: Date? = nil, upstream: String? = nil, statedDuration: Double? = nil) {
         self.url = url; self.headers = headers; self.claimedQuality = claimedQuality
         self.resolvedAt = resolvedAt; self.expiresAt = expiresAt; self.upstream = upstream
+        self.statedDuration = statedDuration
     }
 }
 
@@ -321,6 +328,8 @@ public struct MusicAttempt: Identifiable, Hashable, Sendable {
 
 /// The channel chosen for a track and why, with what is left to fall back on.
 public struct MusicPlaybackSelection: Sendable {
+    /// The preference that selected this stream, even after the network changes.
+    public var preference: MusicQualityPreference?
     public var track: MusicTrack
     public var candidate: MusicCandidate
     public var stream: ResolvedMusicStream
@@ -332,7 +341,8 @@ public struct MusicPlaybackSelection: Sendable {
     public var untried: [MusicCandidate]
 
     public init(track: MusicTrack, candidate: MusicCandidate, stream: ResolvedMusicStream, probe: MusicProbeResult, degraded: Bool,
-                attempts: [MusicAttempt], untried: [MusicCandidate]) {
+                attempts: [MusicAttempt], untried: [MusicCandidate], preference: MusicQualityPreference? = nil) {
+        self.preference = preference
         self.track = track
         self.candidate = candidate
         self.stream = stream
@@ -347,6 +357,10 @@ extension MusicPlaybackSelection {
     /// What the relay names a copy of this song's stream fetched ahead (`StreamPrecache`), so AVPlayer reads it as the
     /// format it is: a song's address often names none (an API's `?id=`), and the relay would call it a video. Nil for a
     /// stream not fetched ahead: not on the web, a playlist, or a format whose container isn't known.
+    static let enhancedSuffix = "-enhanced.m4a"
+    /// Plays the copy Music Enhance made, not the file itself.
+    public var isEnhanced: Bool { stream.url.isFileURL && stream.url.lastPathComponent.hasSuffix(Self.enhancedSuffix) }
+
     public var precacheExtension: String? { Self.precacheExtension(url: stream.url, codec: probe.format.codec) }
 
     static func precacheExtension(url: URL, codec: MusicCodec) -> String? {
@@ -451,8 +465,16 @@ public struct MusicPreferences: Equatable, Sendable {
     public var lossyFirst: Set<MusicProviderID> = []
     /// The keys the listener entered, by channel, for the channels that need one (`CloudMusic.Channel.keyLabel`).
     public var keys: [String: String]
-    public init(quality: MusicQualityPreference = .losslessPreferred, disabled: Set<MusicProviderID> = [], keys: [String: String] = [:]) {
+    /// Per-place quality overrides (#8155): streaming on Wi‑Fi, streaming on cellular, and downloads. Nil follows
+    /// `quality`, so listeners who never set them keep the single default they had.
+    public var wifiQuality: MusicQualityPreference?
+    public var cellularQuality: MusicQualityPreference?
+    public var downloadQuality: MusicQualityPreference?
+    public init(quality: MusicQualityPreference = .losslessPreferred, disabled: Set<MusicProviderID> = [], keys: [String: String] = [:],
+                wifiQuality: MusicQualityPreference? = nil, cellularQuality: MusicQualityPreference? = nil,
+                downloadQuality: MusicQualityPreference? = nil) {
         self.quality = quality; self.disabled = disabled; self.keys = keys
+        self.wifiQuality = wifiQuality; self.cellularQuality = cellularQuality; self.downloadQuality = downloadQuality
     }
 
     public func key(_ provider: MusicProviderID) -> String { (keys[provider.rawValue] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -467,7 +489,10 @@ public struct MusicPreferences: Equatable, Sendable {
     static func load(_ defaults: UserDefaults, keys vault: SecretVault) -> MusicPreferences {
         MusicPreferences(quality: defaults.string(forKey: "musicQuality").flatMap(MusicQualityPreference.init(rawValue:)) ?? .losslessPreferred,
                          disabled: Set((defaults.stringArray(forKey: "musicDisabledProviders") ?? []).map(MusicProviderID.init(rawValue:))),
-                         keys: vault.decoded([String: String].self) ?? [:])
+                         keys: vault.decoded([String: String].self) ?? [:],
+                         wifiQuality: MusicQualityPolicy.storedQuality(defaults, key: MusicQualitySlot.wifi.key),
+                         cellularQuality: MusicQualityPolicy.storedQuality(defaults, key: MusicQualitySlot.cellular.key),
+                         downloadQuality: MusicQualityPolicy.storedQuality(defaults, key: MusicQualitySlot.download.key))
             .with { $0.lossyFirst = Set((defaults.stringArray(forKey: "musicLossyFirstProviders") ?? []).map(MusicProviderID.init(rawValue:))) }
     }
 
@@ -480,6 +505,9 @@ public struct MusicPreferences: Equatable, Sendable {
     public func save(_ defaults: UserDefaults = .standard) { save(defaults, keys: Self.keysVault) }
     func save(_ defaults: UserDefaults, keys vault: SecretVault) {
         defaults.set(quality.rawValue, forKey: "musicQuality")
+        for slot in MusicQualitySlot.allCases {
+            MusicQualityPolicy.store(self[slot], defaults: defaults, key: slot.key)
+        }
         defaults.set(disabled.map(\.rawValue).sorted(), forKey: "musicDisabledProviders")
         defaults.set(lossyFirst.map(\.rawValue).sorted(), forKey: "musicLossyFirstProviders")
         let keys = keys.filter { !$0.value.isEmpty }

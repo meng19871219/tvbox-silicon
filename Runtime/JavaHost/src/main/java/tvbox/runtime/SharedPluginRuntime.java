@@ -13,7 +13,7 @@ import org.json.JSONObject;
  */
 public final class SharedPluginRuntime {
     private static final int SOURCE_LIMIT = 24;
-    private record Source(PluginSession session, CloudDriveBridge bridge, Path cache, OpeningGate requests) {}
+    private record Source(HostSession session, CloudDriveBridge bridge, Path cache, OpeningGate requests) {}
     private final NativeProbe.StandardRuntime runtime;
     private final LinkedHashMap<String, Source> sources = new LinkedHashMap<>(16, 0.75f, true);
     /** Requests in flight per source; a busy source is never evicted. Guarded by this. */
@@ -36,7 +36,11 @@ public final class SharedPluginRuntime {
         var guards = NativeLibraries.prepareGuards(jar, cache.toPath().resolve("guards"));
         if (!guards.isEmpty()) System.err.println("ANDROID_GUARDS " + guards.keySet());
         long start = System.nanoTime();
-        var runtime = NativeProbe.openStandard(jar, cache, new File(cache, "profile"));
+        // A Tachiyomi extension's preferences live under its package profile, so an
+        // update (a new digest, a new runtime) keeps them; spiders keep the runtime's.
+        File profile = "tachiyomi".equals(input.optString("api")) && input.has("profile")
+            ? new File(input.getString("profile")) : new File(cache, "profile");
+        var runtime = NativeProbe.openStandard(jar, cache, profile);
         System.err.printf("PLUGIN_RUNTIME_READY %.3fs %s%n", (System.nanoTime() - start) / 1e9, HeapBudget.describe());
         return new SharedPluginRuntime(runtime);
     }
@@ -66,6 +70,7 @@ public final class SharedPluginRuntime {
                     if (source == null) {
                         // Make room first: spider init allocates, and a full heap fails it.
                         synchronized (this) { if (HeapBudget.low()) release(false); }
+                        HeapBudget.requireClassBlock();
                         Source opened = openSource(input, cache);
                         synchronized (this) {
                             sources.put(id, opened);
@@ -173,6 +178,11 @@ public final class SharedPluginRuntime {
             if (recovered != null) return recovered;
         }
         return null;
+    }
+
+    public synchronized void recoverListeners() throws Exception {
+        for (Source source : sources.values()) source.bridge().recoverListeners();
+        CloudDriveBridge.recoverStandardPort();
     }
 
     /**

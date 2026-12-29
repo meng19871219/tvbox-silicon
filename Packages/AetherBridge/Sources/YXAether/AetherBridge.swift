@@ -24,6 +24,8 @@ public final class YXAetherBridge: NSObject, AetherBridging {
     private var failed = false
     private var ended = false
     private var subtitleDelay = 0.0
+    /// The sound is binaural stereo already (`setBinaural`).
+    private var binaural = false
     /// What the load read from the file (its video codec).
     private var probe: SourceProbe?
     /// Dolby Vision 7 with a full enhancement layer: whether the load took the dual-layer route (both layers decoded
@@ -71,6 +73,17 @@ public final class YXAetherBridge: NSObject, AetherBridging {
 
     public func start(_ source: AetherByteSource, name: String, start: Double, options: [String: Any]) {
         self.source = source
+        let ext = (name as NSString).pathExtension.lowercased()
+        let hint: String? = ["mkv": "matroska", "webm": "matroska", "mka": "matroska"][ext]
+        load(.custom(AetherSourceReader(source), formatHint: hint), start: start, options: options)
+    }
+
+    /// An HLS stream on the app's loopback, which the engine reads itself (#7119): it picks its own route for it.
+    public func startStream(_ url: URL, start: Double, options: [String: Any]) {
+        load(.url(url), start: start, options: options)
+    }
+
+    private func load(_ media: MediaSource, start: Double, options: [String: Any]) {
         Self.current = self
         var load = LoadOptions()
         load.matchContentEnabled = options["matchContent"] as? Bool ?? false
@@ -82,14 +95,18 @@ public final class YXAetherBridge: NSObject, AetherBridging {
             Task.detached(priority: .userInitiated) { _ = await AetherEngine.prewarmDualLayerDolbyVision() }
         }
         load.foldsDolbyVisionFEL = options["dolbyVisionFEL"] as? Bool ?? true
+        // TrueHD Atmos, DTS:X and (with both Dolby Vision layers composed) E-AC-3 Atmos: their objects and heights rendered
+        // to 7.1.4, which the system plays as spatial audio or sends to an Atmos receiver (Docs/object-audio.md). iOS, tvOS
+        // and macOS 26 or later; the engine keeps its channel bridge where it can't.
+        if options["objectAudio"] as? Bool == true { load.objectAudioRendering = .render(.l714) }
+        // Headphones without the system's Spatial Audio: surround, or the bed rendered above, as binaural stereo.
+        binaural = options["binaural"] as? Bool ?? false
+        load.audioShaping = AudioShaping(binaural: binaural)
         dualLayer = nil
-        let ext = (name as NSString).pathExtension.lowercased()
-        let hint: String? = ["mkv": "matroska", "webm": "matroska", "mka": "matroska"][ext]
-        let reader = AetherSourceReader(source)
         observe()
         loading = Task { [weak self] in
             do {
-                let probe = try await self?.engine.load(source: .custom(reader, formatHint: hint), startPosition: start > 0 ? start : nil, options: load)
+                let probe = try await self?.engine.load(source: media, startPosition: start > 0 ? start : nil, options: load)
                 self?.probe = probe
             } catch is CancellationError {
             } catch {
@@ -151,6 +168,10 @@ public final class YXAetherBridge: NSObject, AetherBridging {
     public func setVolume(_ volume: Float) { level = volume; engine.volume = muted ? 0 : volume }
     public func setMuted(_ muted: Bool) { self.muted = muted; engine.volume = muted ? 0 : level }
     public func setFills(_ fills: Bool) { engine.videoGravity = fills ? .resizeAspectFill : .resizeAspect; container.fills = fills }
+    public func setGravity(_ gravity: String) {
+        engine.videoGravity = AVLayerVideoGravity(rawValue: gravity)
+        container.fills = gravity == AVLayerVideoGravity.resizeAspectFill.rawValue
+    }
 
     public var position: Double { engine.clock.currentTime }
     public var duration: Double { engine.duration.isFinite ? max(0, engine.duration) : 0 }
@@ -250,6 +271,7 @@ public final class YXAetherBridge: NSObject, AetherBridging {
     /// AE#464: the engine moves the sound on the routes whose timestamps it holds.
     public var canDelayAudio: Bool { engine.videoRoute == .software || engine.videoRoute == .loopback }
     public func setAudioDelay(_ seconds: Double) { engine.setAudioDelay(seconds) }
+    public func setBinaural(_ on: Bool) { binaural = on; engine.setAudioShaping(AudioShaping(binaural: on)) }
 
     public func subtitleLines(from start: Double, to end: Double) -> [[String: Any]] {
         engine.subtitleCues.compactMap { cue -> [String: Any]? in
@@ -291,6 +313,11 @@ public final class YXAetherBridge: NSObject, AetherBridging {
             .debounce(for: .milliseconds(50), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.send("pictureInPicture") }
             .store(in: &subscriptions)
+        // For a video AVPlayer lets the system spatialize stereo too (Spatialize Stereo), which would place binaural sound
+        // around the listener a second time. Every rebuild brings a new item; the engine's other route never allows stereo.
+        engine.$currentAVPlayerItem.sink { [weak self] item in
+            if self?.binaural == true { item?.allowedAudioSpatializationFormats = .multichannel }
+        }.store(in: &subscriptions)
         engine.$subtitleCues.sink { [weak self] cues in self?.container.subtitles.cues = cues }.store(in: &subscriptions)
         engine.clock.$sourceTime.sink { [weak self] time in self?.container.subtitles.time = time }.store(in: &subscriptions)
         Publishers.CombineLatest3(engine.$sourceVideoWidth, engine.$sourceVideoHeight, engine.$activeSubtitleTrackIndex)

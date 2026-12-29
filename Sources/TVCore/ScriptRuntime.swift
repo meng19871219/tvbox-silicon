@@ -75,6 +75,11 @@ public actor ScriptRuntime {
         let envelope = try await session.call(params, drives: DriveAccess.call?.payload ?? .object([:]))
         DriveAccess.call?.absorb(envelope)
         if let message = PluginFailure.message(envelope) {
+            // The spider can keep a promise whose last callback was cancelled. Once QuickJS finds no way
+            // to settle it, retire this session after its callers finish. Never replay a source action (#8022).
+            if envelope["errorCode"]?.string == "stranded_promise", sessions[key] === session {
+                retired.insert(key)
+            }
             Diagnostics.shared.record(.error, "script.request", PluginFailure.diagnostic(source: site.key, envelope))
             throw TVError.unsupported(message)
         }
@@ -142,6 +147,7 @@ public actor ScriptRuntime {
         let left = busy[key, default: 1] - 1
         busy[key] = left > 0 ? left : nil
         if left <= 0, retired.remove(key) != nil {
+            recent.removeAll { $0 == key }
             sessions.removeValue(forKey: key)?.close()
             scripts[key] = nil
         }
@@ -254,6 +260,43 @@ enum ScriptModuleCache {
     }
 }
 
+/// One download of a module at a time: many sources started together (a search) load the same libraries, and each one's
+/// own copy of the answer, its text and its JSON at once ran a phone out of memory.
+final class ScriptModuleDownloads: @unchecked Sendable {
+    static let shared = ScriptModuleDownloads()
+    private final class Download { var source: String?; var done = false }
+    private let condition = NSCondition()
+    private var running: [String: Download] = [:]
+    /// How many callers wait for another's download (tests).
+    private(set) var waiting = 0
+
+    /// Runs `load`, or waits for the one already running for `address` and returns its source. When that one fails, or was
+    /// stopped with the source that began it, the caller loads the module itself. Blocks. Throws when `stopped` says so.
+    func source(_ address: String, stopped: () -> Bool, load: () throws -> String) throws -> String {
+        condition.lock()
+        if let other = running[address] {
+            waiting += 1
+            while !other.done, !stopped() { condition.wait(until: Date().addingTimeInterval(0.1)) }
+            waiting -= 1
+            let (done, source) = (other.done, other.source)
+            condition.unlock()
+            if let source { return source }
+            guard done else { throw CancellationError() }
+            return try load()
+        }
+        let mine = Download()
+        running[address] = mine
+        condition.unlock()
+        var source: String?
+        defer {
+            condition.withLock { mine.source = source; mine.done = true; running[address] = nil; condition.broadcast() }
+        }
+        let loaded = try load()
+        source = loaded
+        return loaded
+    }
+}
+
 /// One QuickJS runtime pinned to one thread. Cancellation retains the native execution fence.
 final class ScriptSession: @unchecked Sendable {
     private let thread: ScriptThread
@@ -304,14 +347,19 @@ final class ScriptSession: @unchecked Sendable {
         return session
     }
 
+    /// A call that runs out of its time answers as QuickJS's own deadline does ("interrupted: the script did not finish
+    /// in time"), which callers read as a timeout ("took too long", MusicProviderError.timeout). It used to answer
+    /// "The script operation stopped", the same as a call its caller cancelled, so timeouts were never told apart.
     func evaluate(_ expression: String, within seconds: Double) async -> [String: JSONValue] {
         let stopped: [String: JSONValue] = ["error": .string("The script operation stopped")]
-        return await perform(seconds: seconds, stopped: stopped) { token in
+        let late: [String: JSONValue] = ["error": .string("interrupted: the script did not finish in time")]
+        return await perform(seconds: seconds, stopped: stopped, timedOut: late) { token in
             self.evaluate(expression, seconds: seconds, token: token) ?? stopped
         }
     }
 
-    private func perform<T: Sendable>(seconds: Double, stopped: T, _ body: @escaping (ScriptCancellation) -> T) async -> T {
+    /// `stopped` answers a call that was cancelled or whose session closed; `timedOut`, when given, one that ran out of time.
+    private func perform<T: Sendable>(seconds: Double, stopped: T, timedOut: T? = nil, _ body: @escaping (ScriptCancellation) -> T) async -> T {
         let token = ScriptCancellation(), scope = ScriptRequestScope()
         let id = UUID()
         guard token.pointer != nil, stateLock.withLock({
@@ -326,19 +374,20 @@ final class ScriptSession: @unchecked Sendable {
                 // The time allowed starts when the VM takes the call, not while it waits behind the session's
                 // other calls (as `tv_script_call` counts it).
                 scope.arm(seconds)
-                let expiry = DispatchWorkItem { if token.cancel() { scope.cancel() } }
+                let expiry = DispatchWorkItem { if token.cancel(timedOut: true) { scope.cancel() } }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, seconds), execute: expiry)
                 defer { expiry.cancel() }
                 self.bridge.beginRequest(scope)
                 let result = body(token)
-                if scope.deadline.timeIntervalSinceNow <= 0 { token.cancel() }
+                if scope.deadline.timeIntervalSinceNow <= 0 { token.cancel(timedOut: true) }
                 let completed = token.finish()
                 if !completed { scope.cancel() }
                 if let script = self.script {
                     tv_script_operation_finish(script, token.pointer)
                 }
                 self.bridge.endRequest(scope)
-                return completed ? result : stopped
+                if completed { return result }
+                return token.timedOut ? timedOut ?? stopped : stopped
             }
         } onCancel: { if token.cancel() { scope.cancel() } }
     }
@@ -371,7 +420,10 @@ final class ScriptSession: @unchecked Sendable {
         let envelope = await evaluate("__tvbox.call(\(json), \(given))", within: 60)
         try Task.checkCancellation()
         if let value = envelope["value"]?.object { return value }
-        return ["error": .string(envelope["error"]?.string ?? "The script failed"), "errorCode": .string("script_error")]
+        let error = envelope["error"]?.string ?? "The script failed"
+        // A call that ran out of its time is a slow source, said as such (PluginFailure), not a script error.
+        let code = envelope["errorCode"]?.string ?? (error.contains("did not finish in time") ? "source_timeout" : "script_error")
+        return ["error": .string(error), "errorCode": .string(code)]
     }
 
     private func evaluate(_ expression: String, seconds: Double, token: ScriptCancellation) -> [String: JSONValue]? {
@@ -402,12 +454,16 @@ private final class ScriptCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private enum State { case active, cancelled, finished }
     private var state = State.active
+    private var late = false
     init() { pointer = tv_script_cancellation_create() }
     var isActive: Bool { lock.withLock { state == .active } }
-    @discardableResult func cancel() -> Bool {
+    /// Whether the operation was stopped by its deadline rather than by its caller or its session closing.
+    var timedOut: Bool { lock.withLock { late } }
+    @discardableResult func cancel(timedOut: Bool = false) -> Bool {
         lock.withLock {
             guard state == .active else { return false }
             state = .cancelled
+            late = timedOut
             tv_script_cancellation_cancel(pointer)
             return true
         }
@@ -593,6 +649,15 @@ final class ScriptBridge: @unchecked Sendable {
         // A development server's modules (`yingxia serve`) are always loaded afresh.
         let developing = URL(string: address).map { DeveloperServer.shared.reports($0) } ?? false
         if !developing, let cached = ScriptModuleCache.source(file, within: ScriptModuleCache.fresh) { return cached }
+        if developing { return try download(address, to: file) }
+        let request = request
+        return try ScriptModuleDownloads.shared.source(address, stopped: { request.map { $0.cancelled || $0.deadline.timeIntervalSinceNow <= 0 } ?? false }) {
+            // Another source's download can have ended since the look above.
+            try ScriptModuleCache.source(file, within: ScriptModuleCache.fresh) ?? download(address, to: file)
+        }
+    }
+
+    private func download(_ address: String, to file: URL) throws -> String {
         let answer = try JSONDecoder().decode([String: JSONValue].self, from: Data(try ScriptHTTP.perform(String(decoding: JSONSerialization.data(withJSONObject: ["url": address, "timeout": 20000]), as: UTF8.self), scope: request).utf8))
         if let code = answer["code"]?.int, (200..<300).contains(code), let source = answer["content"]?.string, !source.isEmpty {
             ScriptModuleCache.save(source, to: file)

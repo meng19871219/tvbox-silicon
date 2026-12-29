@@ -15,30 +15,36 @@ struct CloudDriveView: View {
     @State private var error: String?
     @State private var saving = false
     @State private var showsManual = false
+    /// The drive whose saved sign-in it refused, opened from that drive's page (#8208): its row says so and offers Sign In
+    /// Again, which replaces the sign-in without signing out first. Cleared once a new one is saved.
+    @State private var expired: CloudProvider?
+    init(expired: CloudProvider? = nil) { _expired = State(initialValue: expired) }
     var body: some View {
         SettingsPage(title: L10n.text("Cloud Drive Accounts"), symbol: "externaldrive") {
             SettingsGroup(footer: store.extrasUnlocked ? L10n.text("Sign in to Quark and UC on their official page, and to Baidu and Aliyun by scanning a code with their phone app. Yingxia stores the login on this Mac and supplies it to the plugins you run.")
                             : L10n.text("Sign in to Quark and UC on their official page. Yingxia stores the login on this Mac.")) {
                 ForEach(CloudProvider.shown(store)) { provider in
                     let signedIn = provider.isSignedIn(accounts)
+                    let stale = signedIn && provider == expired
                     SettingsRow(symbol: provider.symbol, tint: provider.tint, title: provider.name,
-                                subtitle: L10n.text(signedIn ? "Signed In" : "Not Signed In")) {
-                        if signedIn {
+                                subtitle: stale ? L10n.text("Sign-In Expired") : L10n.text(signedIn ? "Signed In" : "Not Signed In")) {
+                        if stale {
+                            Button(L10n.text("Sign In Again")) { signIn(provider) }.settingsButton(prominent: true)
+                        } else if signedIn {
                             Button(L10n.text("Sign Out")) {
                                 provider.clear(&accounts)
                                 EmbeddedJarHost.forgetPluginSignIns(provider.pluginFiles)
                                 save()
                             }.settingsButton()
                         } else {
-                            Button(L10n.text("Sign In")) {
-                                if provider == .xunlei { texting = true } else if provider.signsInOnWeb { login = provider } else { scan = provider }
-                            }.settingsButton(prominent: true)
+                            Button(L10n.text("Sign In")) { signIn(provider) }.settingsButton(prominent: true)
                         }
                     }
                 }
             }
             DriveTVSignInGroup(accounts: accounts)
             DriveAccessGroup()
+            if CloudProvider.baidu.isSignedIn(accounts) { BaiduQualityGroup() }
             if store.extrasUnlocked {
             SettingsGroup(title: L10n.text("Advanced"),
                           footer: L10n.text("You can also paste existing credentials. They are stored locally and supplied to the subscription plugins you run. Saving restarts plugin sessions.")) {
@@ -66,11 +72,13 @@ struct CloudDriveView: View {
                 accounts = (try? CloudDriveAccounts.load()) ?? accounts
                 notice = L10n.text("Accounts saved. Retry the video source.")
                 error = nil
+                if expired == provider { expired = nil }
             }
         }
         .sheet(item: $scan) { provider in
             CloudCodeSignIn(provider: provider) {
                 accounts = (try? CloudDriveAccounts.load()) ?? accounts
+                if expired == provider { expired = nil }
                 save()
             }
         }
@@ -79,8 +87,12 @@ struct CloudDriveView: View {
                 accounts = (try? CloudDriveAccounts.load()) ?? accounts
                 notice = L10n.text("Accounts saved. Retry the video source.")
                 error = nil
+                if expired == .xunlei { expired = nil }
             }
         }
+    }
+    private func signIn(_ provider: CloudProvider) {
+        if provider == .xunlei { texting = true } else if provider.signsInOnWeb { login = provider } else { scan = provider }
     }
     private func save() {
         saving = true; notice = nil; error = nil
@@ -350,14 +362,27 @@ struct CloudDriveView: View {
     @State private var accounts = CloudDriveAccounts()
     @State private var login: CloudProvider?
     @State private var error: String?
+    /// The drive whose saved sign-in it refused, opened from that drive's page (#8208): its row says so and offers Sign In
+    /// Again, which replaces the sign-in without signing out first, and Apple TV focuses it. Cleared once a new one is saved.
+    @State private var expired: CloudProvider?
+    #if os(tvOS)
+    @FocusState private var focused: CloudProvider?
+    #endif
+    init(expired: CloudProvider? = nil) { _expired = State(initialValue: expired) }
     var body: some View {
         SettingsPage(title: L10n.text("Cloud Drive Accounts"), symbol: "externaldrive") {
             SettingsGroup(footer: footer) {
                 ForEach(CloudProvider.shown(store)) { provider in
                     let signedIn = provider.isSignedIn(accounts)
+                    let stale = signedIn && provider == expired
                     SettingsRow(symbol: provider.symbol, tint: provider.tint, title: provider.name,
-                                subtitle: L10n.text(signedIn ? "Signed In" : "Not Signed In")) {
-                        if signedIn {
+                                subtitle: stale ? L10n.text("Sign-In Expired") : L10n.text(signedIn ? "Signed In" : "Not Signed In")) {
+                        if stale {
+                            Button(L10n.text("Sign In Again")) { login = provider }.settingsButton(prominent: true)
+                                #if os(tvOS)
+                                .focused($focused, equals: provider)
+                                #endif
+                        } else if signedIn {
                             Button(L10n.text("Sign Out")) { signOut(provider) }.settingsButton()
                         } else {
                             Button(L10n.text("Sign In")) { login = provider }.settingsButton(prominent: true)
@@ -367,34 +392,57 @@ struct CloudDriveView: View {
             }
             DriveTVSignInGroup(accounts: accounts)
             DriveAccessGroup()
+            if CloudProvider.baidu.isSignedIn(accounts) { BaiduQualityGroup() }
+            if store.extrasUnlocked {
+                // The Mac's Advanced group, as a page per drive (#8755): a code to scan needs another phone, and a
+                // cookie put in Source Variables never reaches this sign-in. Guangya and Xunlei keep structured
+                // tokens only their own sign-in makes, so they have no paste page.
+                SettingsGroup(title: L10n.text("Advanced")) {
+                    ForEach(CloudProvider.shown(store).filter(\.acceptsPastedCredential)) { provider in
+                        SettingsLinkRow(symbol: "key.fill", tint: provider.tint, title: provider.name,
+                                        subtitle: L10n.text("Paste Credentials Manually")) {
+                            CloudPasteCredentialView(provider: provider) { signedIn(provider) }
+                        }
+                        .accessibilityIdentifier("cloud.paste.\(provider.rawValue)")
+                    }
+                }
+            }
             if let error { Label(error, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(Brand.rose) }
         }
         .task { reload() }
+        #if os(tvOS)
+        .defaultFocus($focused, expired)
+        #endif
         #if os(iOS)
         .sheet(item: $login) { provider in
-            if provider == .xunlei { XunleiSignInView(signedIn: reload) }
+            if provider == .xunlei { XunleiSignInView(signedIn: { signedIn(provider) }) }
             else if [.pan115, .tianyi, .pan123, .guangya].contains(provider) {
                 // 115, Tianyi Cloud, 123pan and Guangya have no sign-in page here, only the code to scan with their app on another phone.
                 NavigationStack {
-                    CloudCodeSignIn(provider: provider) { reload() }
+                    CloudCodeSignIn(provider: provider) { signedIn(provider) }
                         .navigationTitle(L10n.text("Sign In to %@", provider.name))
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar { ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Cancel")) { login = nil } } }
                 }
             } else if provider.qrDrive == nil {
-                WebSignInView(service: provider.webSignIn, signedIn: reload)
+                WebSignInView(service: provider.webSignIn, signedIn: { signedIn(provider) })
             } else {
-                WebSignInView(service: provider.webSignIn, signedIn: reload) {
-                    CloudCodeSignIn(provider: provider) { reload() }
+                WebSignInView(service: provider.webSignIn, signedIn: { signedIn(provider) }) {
+                    CloudCodeSignIn(provider: provider) { signedIn(provider) }
                 }
             }
         }
         #else
         .fullScreenCover(item: $login) { provider in
-            if provider == .xunlei { XunleiSignInView(signedIn: reload) }
-            else { CloudCodeSignIn(provider: provider) { reload() } }
+            if provider == .xunlei { XunleiSignInView(signedIn: { signedIn(provider) }) }
+            else { CloudCodeSignIn(provider: provider) { signedIn(provider) } }
         }
         #endif
+    }
+    /// A sign-in was saved: the row shows it, and an expired one no longer says so.
+    private func signedIn(_ provider: CloudProvider) {
+        if expired == provider { expired = nil }
+        reload()
     }
     private var footer: String {
         #if os(iOS)
@@ -416,7 +464,81 @@ struct CloudDriveView: View {
         do { try updated.save(); accounts = updated; error = nil } catch { self.error = error.localizedDescription }
     }
 }
+
+/// Pastes a drive's cookie or token instead of signing in (#8755), into the same `CloudDriveAccounts` the
+/// sign-in page and code write, so plugins and Cloud Files read it the same way and the viewer's iCloud
+/// Keychain choice for sign-ins applies to it too. The saved value is never shown back or logged; the field
+/// starts empty and is cleared on save. A page, not a sheet: a sheet on a pushed page hangs tvOS 27.
+private struct CloudPasteCredentialView: View {
+    let provider: CloudProvider
+    let saved: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var error: String?
+
+    var body: some View {
+        SettingsPage(title: provider.name, symbol: provider.symbol) {
+            SettingsGroup(title: L10n.text("Paste Credentials Manually"), footer: error) {
+                TextField(L10n.text("Paste a Cookie"), text: $text, axis: .vertical).lineLimit(3...8)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    #if os(tvOS)
+                    .padding(.horizontal, 12)
+                    #endif
+                    .accessibilityIdentifier("cloud.paste.text")
+            }
+            SettingsGroup {
+                #if os(tvOS)
+                TVSettingsAction(title: L10n.text("Save"), action: save).disabled(!canSave)
+                #else
+                Button(L10n.text("Save"), action: save).disabled(!canSave)
+                    .accessibilityIdentifier("cloud.paste.save")
+                #endif
+            }
+        }
+    }
+
+    private var value: String {
+        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A whole header pasted from a browser's developer tools: "Cookie: name=value; …".
+        if value.lowercased().hasPrefix("cookie:") {
+            value = String(value.dropFirst("cookie:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return value
+    }
+    private var canSave: Bool { !value.isEmpty }
+
+    private func save() {
+        do {
+            var accounts = try CloudDriveAccounts.load()
+            provider.set(value, in: &accounts)
+            try accounts.save()
+            text = ""
+            saved()
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
 #endif
+
+extension CloudProvider {
+    /// The account drive behind a drive source, to sign in to again when it refused the saved sign-in (#8208). Nil for
+    /// other sources and for servers (their password is kept with the server, not in Cloud Drive Accounts), and for a
+    /// drive this device's Cloud Drive Accounts doesn't list (China Mobile Cloud on Apple TV).
+    @MainActor static func expired(_ site: Site, _ store: Store) -> CloudProvider? {
+        guard let drive = CloudFilesSource.drive(of: site) else { return nil }
+        return expired(drive, store)
+    }
+
+    /// The same, for a drive opened as a folder in Cloud Files (#8208).
+    @MainActor static func expired(_ drive: CloudFilesDrive, _ store: Store) -> CloudProvider? {
+        guard drive.isAccount, let provider = CloudProvider(rawValue: drive.key),
+              shown(store).contains(provider) else { return nil }
+        return provider
+    }
+}
 
 enum CloudProvider: String, Identifiable, CaseIterable {
     case quark, uc, pan115, tianyi, pan123, guangya, yun139, baidu, aliyun, xunlei
@@ -469,7 +591,12 @@ enum CloudProvider: String, Identifiable, CaseIterable {
     @MainActor static func shown(_ store: Store) -> [CloudProvider] {
         let shown: [CloudProvider] = store.extrasUnlocked ? allCases : [.quark, .uc, .pan115, .baidu, .tianyi, .pan123, .guangya, .yun139]
         #if os(tvOS)
-        return shown.filter { $0 != .yun139 }
+        // China Mobile Cloud signs in only on its web page, which Apple TV has no browser
+        // for — but a sign-in transferred from another device already browses and plays
+        // here (#5972), so its row shows once signed in (state and sign-out), and stays
+        // hidden while signed out rather than offering a sign-in that cannot run.
+        let accounts = (try? CloudDriveAccounts.load()) ?? CloudDriveAccounts()
+        return shown.filter { $0 != .yun139 || $0.isSignedIn(accounts) }
         #else
         return shown
         #endif
@@ -524,6 +651,9 @@ enum CloudProvider: String, Identifiable, CaseIterable {
         case .xunlei: if cookie.isEmpty { accounts.xunlei = nil }
         }
     }
+    /// Whether pasting a cookie or token can stand in for signing in: every drive whose sign-in is one
+    /// string. Guangya's and Xunlei's are structured tokens only their own sign-in makes.
+    var acceptsPastedCredential: Bool { self != .guangya && self != .xunlei }
     func clear(_ accounts: inout CloudDriveAccounts) {
         set("", in: &accounts)
         if self == .uc { accounts.ucToken = "" }
@@ -551,6 +681,7 @@ extension CloudProvider {
             Diagnostics.shared.record(.info, "cloud.signin", "quark login saved mobileTicket=\(accounts.quarkServiceTicket != nil)")
         }
         try accounts.save()
+        if self == .quark { await CloudDriveAccounts.completeQuarkSignIn() }
         await LocalJarHost.shared.reloadCloudAccounts()
         await EmbeddedJarHost.shared.reloadCloudAccounts()
     }

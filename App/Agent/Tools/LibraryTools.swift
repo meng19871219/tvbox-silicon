@@ -28,16 +28,40 @@ import TVCore
                         guard let entry = historyEntry(id, store) else { throw AgentToolError("No history entry has the id `\(id)`.") }
                         return entry
                     }
-                    store.playbackHistory.remove(Set(entries.map(\.id)))
+                    store.removeHistory(Set(entries.map(\.id)))
+                    return .obj(["removed": .list(entries.map { .str($0.context.videoName) })])
+                },
+
+            AppTool("history_clear", .destructive, """
+                Clears what the viewer watched in the last hour, 3 hours, 12 hours or day from their playback \
+                history, as History's Clear Recent History does (their progress is lost). history_remove takes \
+                particular titles instead.
+                """, Schema.object([
+                    "span": Schema.string("How far back.", enum: ["hour", "3_hours", "12_hours", "day"]),
+                ], required: ["span"]), summary: { args in
+                    let span = clearSpan((try? args.string("span")) ?? nil)
+                    let entries = span.map { recent(store, $0) } ?? []
+                    // History's own menu item ("Clear the Last Day") and what it takes away.
+                    return (span.map { L10n.text($0.title) } ?? L10n.text("Allow the assistant to use %@?", "history_clear"),
+                            entries.isEmpty ? nil : names(entries.map(\.context.videoName)))
+                }) { args in
+                    guard let span = clearSpan(try args.requiredString("span")) else {
+                        throw AgentToolError("`span` must be hour, 3_hours, 12_hours or day.")
+                    }
+                    let entries = recent(store, span)
+                    guard !entries.isEmpty else { return .obj(["removed": .list([]), "note": .str("Nothing was watched in that time.")]) }
+                    store.removeHistory(Set(entries.map(\.id)), since: Date().addingTimeInterval(-span.seconds))
                     return .obj(["removed": .list(entries.map { .str($0.context.videoName) })])
                 },
 
             AppTool("favorites_list", .read, """
-                The viewer's favorites: videos, episodes, live channels, songs and cloud files, newest first, with a \
-                favorite_id for play and favorites_remove.
+                The viewer's favorites: videos, episodes, live channels, songs and cloud files, pinned ones first, \
+                then newest first, with a favorite_id for play, favorites_remove and favorites_organize, and the \
+                folders each is in. Also lists the viewer's folders.
                 """, Schema.object([
                     "kind": Schema.string("Only this kind.", enum: ["video", "episode", "live", "music", "cloud"]),
                     "query": Schema.string("Only names containing this text."),
+                    "folder_id": Schema.string("Only the favorites in this folder (folder ids are in every answer)."),
                 ])) { args in try favoritesList(args, context) },
 
             AppTool("favorites_add", .change, """
@@ -66,6 +90,19 @@ import TVCore
                     for item in items where store.favorites.contains(item) { store.favorites.toggle(item) }
                     return .obj(["removed": .list(items.map { .str(title($0)) })])
                 },
+
+            AppTool("favorites_organize", .change, """
+                Organizes the viewer's favorites as the Favorites page does: pin or unpin favorites (pinned ones \
+                come first), and folders: create_folder (a name, optionally with favorite_ids), rename_folder, \
+                delete_folder (its favorites stay favorites), add_to_folder and remove_from_folder. favorites_list \
+                gives the folder_ids and each favorite's folders.
+                """, Schema.object([
+                    "action": Schema.string("What to do.", enum: ["pin", "unpin", "create_folder", "rename_folder", "delete_folder",
+                                                                   "add_to_folder", "remove_from_folder"]),
+                    "favorite_ids": Schema.strings("Favorites from favorites_list."),
+                    "folder_id": Schema.string("The folder, for rename_folder, delete_folder, add_to_folder and remove_from_folder."),
+                    "name": Schema.string("The folder's name, for create_folder and rename_folder (at most 40 characters)."),
+                ], required: ["action"]), summary: { args in organizeSummary(args, store) }) { args in try organize(args, store) },
 
             AppTool("downloads_list", .read, """
                 The viewer's video downloads: title, episode, status and progress, with a download_id for play \
@@ -126,6 +163,22 @@ import TVCore
 
     static func historyID(_ entry: PlaybackHistoryEntry) -> String { "h_" + AgentToolKit.digest(entry.id).prefix(12) }
 
+    static func clearSpan(_ name: String?) -> HistoryClearSpan? {
+        switch name {
+        case "hour": .hour
+        case "3_hours": .threeHours
+        case "12_hours": .halfDay
+        case "day": .day
+        default: nil
+        }
+    }
+
+    /// The titles whose latest watch was within `span`, as History's Clear Recent History finds them.
+    static func recent(_ store: Store, _ span: HistoryClearSpan) -> [PlaybackHistoryEntry] {
+        let since = Date().addingTimeInterval(-span.seconds)
+        return store.visibleHistory.filter { $0.updatedAt >= since }
+    }
+
     static func historyEntry(_ id: String, _ store: Store) -> PlaybackHistoryEntry? {
         store.visibleHistory.first { historyID($0) == id }
     }
@@ -180,11 +233,19 @@ import TVCore
         let store = context.store
         let kind = try args.choice("kind", ["video", "episode", "live", "music", "cloud"])
         let query = try args.string("query")
+        let folder = try args.string("folder_id").map { try favoriteFolder($0, store) }
         let config = store.subscription
-        let found: [(item: JSONValue, card: AgentCard?)] = store.favorites.items.reversed().compactMap { item in
+        let favorites = store.favorites
+        // As the page lists them: the pinned first, then the newest.
+        let items = Favorites.arranged(Array(favorites.items.reversed()), sort: .added, pins: favorites.pins)
+        let found: [(item: JSONValue, card: AgentCard?)] = items.compactMap { item in
             let name = title(item)
             if let query, !name.localizedCaseInsensitiveContains(query) { return nil }
-            var fields: [String: JSONValue?] = ["favorite_id": .str(favoriteID(item)), "title": .str(name)]
+            if let folder, !favorites.isInFolder(item, folder.id) { return nil }
+            let folders = favorites.folders.filter { $0.keys.contains(item.key) }.map { JSONValue.str($0.name) }
+            var fields: [String: JSONValue?] = ["favorite_id": .str(favoriteID(item)), "title": .str(name),
+                                                "pinned": favorites.isPinned(item) ? .bool(true) : nil,
+                                                "folders": folders.isEmpty ? nil : .list(folders)]
             let saved: FavoriteVideo? = switch item {
             case .video(let video): video
             case .episode(let episode): episode.video
@@ -206,8 +267,9 @@ import TVCore
                 guard context.isAvailable(.music) else { return nil }
                 fields["kind"] = .str("music"); fields["artists"] = .text(track.artists.joined(separator: ", "))
                 context.tracks[track.id] = track
-            case .cloud:
+            case .cloud(let file):
                 fields["kind"] = .str("cloud")
+                if file.isFolder == true { fields["is_folder"] = .bool(true) }
             }
             if let kind, fields["kind"] != .str(kind) { return nil }
             // Videos and episodes get a cover card; tapping it plays the favorite.
@@ -218,7 +280,88 @@ import TVCore
             }
             return (.obj(fields), card)
         }
-        return AgentCard.attach(found.prefix(30).compactMap(\.card), to: .capped("favorites", found.map(\.item), limit: 30))
+        let folders: [JSONValue] = favorites.folders.map { folder in
+            .obj(["folder_id": .str(folderID(folder)), "name": .str(folder.name), "count": .num(folder.keys.filter { key in favorites.items.contains { $0.key == key } }.count)])
+        }
+        return AgentCard.attach(found.prefix(30).compactMap(\.card),
+                                to: .capped("favorites", found.map(\.item), limit: 30, extra: ["folders": folders.isEmpty ? nil : .list(folders)]))
+    }
+
+    static func folderID(_ folder: FavoriteFolder) -> String { "fo_" + AgentToolKit.digest(folder.id).prefix(10) }
+
+    static func favoriteFolder(_ id: String, _ store: Store) throws -> FavoriteFolder {
+        guard let folder = store.favorites.folders.first(where: { folderID($0) == id }) else {
+            throw AgentToolError("No folder has the id `\(id)`. favorites_list lists the folders.")
+        }
+        return folder
+    }
+
+    private static let organizeActions = ["pin", "unpin", "create_folder", "rename_folder", "delete_folder", "add_to_folder", "remove_from_folder"]
+
+    private static func organizeSummary(_ args: AgentArguments, _ store: Store) -> (summary: String, detail: String?) {
+        let items = ((try? args.strings("favorite_ids")) ?? nil)?.compactMap { favorite($0, store) } ?? []
+        let list = names(items.map(title))
+        let folder = ((try? args.string("folder_id")) ?? nil).flatMap { try? favoriteFolder($0, store) }
+        let name = ((try? args.string("name")) ?? nil) ?? ""
+        switch (try? args.choice("action", organizeActions)) ?? nil {
+        case "pin"?: return (L10n.text("Pin %@?", list), nil)
+        case "unpin"?: return (L10n.text("Unpin %@?", list), nil)
+        case "create_folder"?: return (L10n.text("Create the folder “%@”?", name), items.isEmpty ? nil : list)
+        case "rename_folder"?: return (L10n.text("Rename the folder “%@” to “%@”?", folder?.name ?? "?", name), nil)
+        case "delete_folder"?: return (L10n.text("Delete the folder “%@”?", folder?.name ?? "?"), L10n.text("Its favorites stay in Favorites."))
+        case "add_to_folder"?: return (L10n.text("Add %@ to “%@”?", list, folder?.name ?? "?"), nil)
+        case "remove_from_folder"?: return (L10n.text("Remove %@ from “%@”?", list, folder?.name ?? "?"), nil)
+        default: return (L10n.text("Allow the assistant to use %@?", "favorites_organize"), nil)
+        }
+    }
+
+    private static func organize(_ args: AgentArguments, _ store: Store) throws -> JSONValue {
+        guard let action = try args.choice("action", organizeActions) else {
+            throw AgentToolError("Give `action`: \(organizeActions.joined(separator: ", ")).")
+        }
+        let favorites = store.favorites
+        func items() throws -> [FavoriteItem] {
+            let ids = try args.strings("favorite_ids") ?? []
+            return try ids.map { id in
+                guard let item = favorite(id, store) else { throw AgentToolError("No favorite has the id `\(id)`. Call favorites_list.") }
+                return item
+            }
+        }
+        func needItems() throws -> [FavoriteItem] {
+            let found = try items()
+            guard !found.isEmpty else { throw AgentToolError("Give at least one id in `favorite_ids`.") }
+            return found
+        }
+        switch action {
+        case "pin", "unpin":
+            let found = try needItems()
+            // Pinned last goes on top, so the first given ends up first.
+            for item in found.reversed() { if action == "pin" { favorites.pin(item) } else { favorites.unpin(item) } }
+            return .obj([action == "pin" ? "pinned" : "unpinned": .list(found.map { .str(title($0)) })])
+        case "create_folder":
+            let name = try args.requiredString("name")
+            if let same = favorites.folders.first(where: { $0.name == name }) {
+                throw AgentToolError("A folder is already called “\(name)” (folder_id `\(folderID(same))`): use add_to_folder.")
+            }
+            let found = try items()
+            guard let id = favorites.createFolder(named: name, with: found), let folder = favorites.folders.first(where: { $0.id == id }) else {
+                throw AgentToolError("Give the folder a name.")
+            }
+            return .obj(["created": .str(folder.name), "folder_id": .str(folderID(folder)), "added": .num(found.count)])
+        case "rename_folder":
+            let folder = try favoriteFolder(try args.requiredString("folder_id"), store)
+            favorites.renameFolder(folder.id, to: try args.requiredString("name"))
+            return .obj(["renamed": .str(folder.name), "name": .str(favorites.folders.first { $0.id == folder.id }?.name ?? folder.name)])
+        case "delete_folder":
+            let folder = try favoriteFolder(try args.requiredString("folder_id"), store)
+            favorites.deleteFolder(folder.id)
+            return .obj(["deleted": .str(folder.name)])
+        default:
+            let folder = try favoriteFolder(try args.requiredString("folder_id"), store)
+            let found = try needItems()
+            for item in found { favorites.setItem(item, inFolder: folder.id, action == "add_to_folder") }
+            return .obj([action == "add_to_folder" ? "added" : "removed": .list(found.map { .str(title($0)) }), "folder": .str(folder.name)])
+        }
     }
 
     private static func addFavorite(_ args: AgentArguments, _ context: AgentToolContext) async throws -> JSONValue {
@@ -243,6 +386,7 @@ import TVCore
             store.play(episode)
             return try await VideoTools.started(store, title: title(item))
         case .cloud(let file):
+            guard file.isFolder != true else { throw AgentToolError("This favorite is a folder, not a playable file. Open it from Favorites.") }
             store.play(file)
             return try await VideoTools.started(store, title: file.fileName)
         case .live(let channel):

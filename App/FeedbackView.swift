@@ -23,11 +23,56 @@ enum Support {
 /// are uploaded when it is sent (Feedback.Attachment), with the progress in the composer.
 struct FeedbackView: View {
     @Environment(Store.self) private var store
-    @State private var kind = Feedback.Kind.bug
-    @State private var message = ""
-    @State private var context = ""
-    @State private var contextLoaded = false
-    @AppStorage(Feedback.includeDetailsKey) private var includeDetails = true
+    var body: some View {
+        let draft = FeedbackDrafts.editor(for: store.profile)
+        Group {
+            if draft.isLoaded {
+                FeedbackComposer(draft: draft, owner: store.importOrigin)
+            } else {
+                // One small file: gone before it is seen.
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).task { await draft.load() }
+            }
+        }
+        .id("\(store.profile.id):\(store.importOrigin.generation)")
+    }
+}
+
+/// One editor/file per profile, shared by windows. A removed profile's draft file goes with its existing profile folder.
+@MainActor private enum FeedbackDrafts {
+    private static var editors: [String: FeedbackDraft] = [:]
+    static func editor(for profile: Profile) -> FeedbackDraft {
+        #if DEBUG
+        let qa = UserDefaults.standard.bool(forKey: "qaIsolatedData") || UserDefaults.standard.object(forKey: "qaFeedbackDraft") != nil
+            || UserDefaults.standard.object(forKey: "qaFeedback") != nil
+        #else
+        let qa = false
+        #endif
+        let key = (qa ? "qa:" : "") + profile.id
+        let valid = Set(Profiles.shared.all.map { (qa ? "qa:" : "") + $0.id })
+        editors = editors.filter { valid.contains($0.key) }
+        if let existing = editors[key] { return existing }
+        #if os(tvOS)
+        let base = URL.cachesDirectory
+        #else
+        let base = URL.applicationSupportDirectory
+        #endif
+        let folder = Profiles.shared.folder(for: profile) ?? base.appending(path: "com.tvbox.yingxia", directoryHint: .isDirectory)
+        let file = qa ? nil : folder.appending(path: "FeedbackDraft", directoryHint: .isDirectory).appending(path: "draft.json")
+        let include = UserDefaults.standard.object(forKey: Feedback.includeDetailsKey) as? Bool ?? true
+        let value = FeedbackDraft(file: file, includeDetails: include)
+        editors[key] = value
+        return value
+    }
+}
+
+private struct FeedbackComposer: View {
+    @Environment(Store.self) private var store
+    @Environment(\.scenePhase) private var scenePhase
+    let draft: FeedbackDraft
+    let owner: SubscriptionImportCheck.Origin
+    @State private var viewID = UUID()
+    @State private var openedDraft = false
+    @AppStorage(Feedback.includeDetailsKey) private var defaultIncludeDetails = true
     @State private var sending = false
     @State private var sent: Feedback.Issue?
     /// The shown issue is one an identical message already opened, not a new one (#2322).
@@ -35,10 +80,12 @@ struct FeedbackView: View {
     @State private var error: String?
     @State private var history: [Feedback.Sent] = []
     @State private var statuses: [Int: Feedback.Status] = [:]
-    @State private var checking = false
+    /// The issues being asked about right now.
+    @State private var asking: Set<Int> = []
+    /// Older issues (past `Feedback.checkedAtOpen`) asked about on this visit, when the viewer opened one (#7173).
+    @State private var opened: Set<Int> = []
     @State private var checkFailed = false
     @State private var attachments: [Feedback.Attachment] = []
-    @State private var attachLog = true
     /// How far the uploads have got while sending, 0...1.
     @State private var progress: Double?
     #if os(tvOS)
@@ -50,15 +97,22 @@ struct FeedbackView: View {
     @State private var detailsNote: String?
     #endif
 
-    static var note: String {
-        L10n.text("Your feedback becomes a public issue on Yingxia's GitHub page, with the app and system versions, the device model, the language and the included details. Please don't include accounts or passwords.")
+    static func note(details: Bool) -> String {
+        details ? L10n.text("Your feedback becomes a public issue on Yingxia's GitHub page, with the app and system versions, the device model, the language and the included details. Please don't include accounts or passwords.")
+            : L10n.text("Your feedback becomes a public issue on Yingxia's GitHub page, with the app and system versions, the device model and the language. Please don't include accounts or passwords.")
     }
     static var logNote: String {
         L10n.text("The diagnostic log goes to the developer only, not into the public issue. It helps find what went wrong.")
     }
     /// Said above the Send button: what goes along besides the message, and where to switch it off (#6010).
-    static var attachedNote: String {
-        L10n.text("Also sent with your feedback: the diagnostic log (only the developer sees it), and the subscription list and recently played shown under Included Details (they appear in the public issue). To leave them out, turn off Included Details and Attach Diagnostic Log before you send.")
+    /// Names only what is on (#8632); nil with both off.
+    static func attachedNote(details: Bool, log: Bool) -> String? {
+        switch (details, log) {
+        case (true, true): L10n.text("Also sent with your feedback: the diagnostic log (only the developer sees it), and the subscription list and recently played shown under Included Details (they appear in the public issue). To leave them out, turn off Included Details and Attach Diagnostic Log before you send.")
+        case (true, false): L10n.text("Also sent with your feedback: the subscription list and recently played shown under Included Details (they appear in the public issue). To leave them out, turn off Included Details before you send.")
+        case (false, true): L10n.text("Also sent with your feedback: the diagnostic log, which only the developer sees. To leave it out, turn off Attach Diagnostic Log before you send.")
+        case (false, false): nil
+        }
     }
     static var mediaNote: String {
         L10n.text("Pictures and videos you add appear in the public issue, without where they were taken.")
@@ -66,13 +120,60 @@ struct FeedbackView: View {
     static var contextNote: String {
         L10n.text("Your subscriptions and what you played lately help find the problem. Edit or remove anything you'd rather keep private.")
     }
+    /// Saves the draft now, keeping an iPhone, iPad or Apple TV app that is being put away running until it is on disk.
+    private func saveDraft() {
+        #if os(macOS)
+        Task { await draft.save() }
+        #else
+        let task = UIApplication.shared.beginBackgroundTask(withName: "Feedback draft")
+        Task {
+            await draft.save()
+            UIApplication.shared.endBackgroundTask(task)
+        }
+        #endif
+    }
+    private var ownsDraft: Bool { store.importOrigin == owner }
+    private var isSending: Bool { sending || draft.isSubmitting }
+    private var kind: Feedback.Kind { draft.kind }
+    private var message: String { draft.message }
+    private var context: String { draft.context }
+    private var includeDetails: Bool { draft.includeDetails }
+    private var attachLog: Bool { draft.attachLog }
+    private var kindBinding: Binding<Feedback.Kind> {
+        Binding(get: { kind }, set: { if ownsDraft { draft.kind = $0 } })
+    }
+    private var messageBinding: Binding<String> {
+        Binding(get: { message }, set: { if ownsDraft { draft.message = $0 } })
+    }
+    private var contextBinding: Binding<String> {
+        Binding(get: { context }, set: { if ownsDraft { draft.setContext($0, freshContext: freshContext) } })
+    }
+    private var includeDetailsBinding: Binding<Bool> {
+        Binding(get: { includeDetails }, set: { value in
+            guard ownsDraft else { return }
+            defaultIncludeDetails = value // The original preference changes only on explicit selection, not restoration.
+            draft.setIncludeDetails(value, freshContext: freshContext)
+        })
+    }
+    private var attachLogBinding: Binding<Bool> {
+        Binding(get: { attachLog }, set: { if ownsDraft { draft.attachLog = $0 } })
+    }
+    private var attachmentsBinding: Binding<[Feedback.Attachment]> {
+        Binding(get: { attachments }, set: { files in
+            guard ownsDraft else { return }
+            guard files != attachments else { return }
+            attachments = files
+            draft.attachmentsChanged(in: viewID, hasMedia: !files.isEmpty)
+        })
+    }
+    private var displayedError: String? { error ?? (draft.storageFailed ? L10n.text("Unable to Complete") : nil) }
     private var freshContext: String {
-        Feedback.context(subscriptions: store.subscriptions, errors: store.subscriptionErrors, history: store.playbackHistory.entries)
+        Feedback.context(subscriptions: store.subscriptions, errors: store.subscriptionErrors, history: store.visibleHistory)
     }
     private var empty: Bool { message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var thanks: String? {
         sent.map { issue in
-            let line = alreadySent ? L10n.text("Already sent as issue #%lld.", issue.number) : L10n.text("Thanks! Your feedback is issue #%lld.", issue.number)
+            let line = alreadySent ? L10n.text("Already sent as issue #%@.", String(issue.number)) : L10n.text("Thanks! Your feedback is issue #%@.", String(issue.number))
             return MemberTag.Kind(tier: issue.tier).map { line + " " + $0.note } ?? line
         }
     }
@@ -87,28 +188,36 @@ struct FeedbackView: View {
     var body: some View {
         content
             .onAppear {
-                guard !contextLoaded else { return }
-                contextLoaded = true
-                context = freshContext
+                guard ownsDraft else { return }
+                draft.open(viewID, freshContext: freshContext, includeDetailsDefault: defaultIncludeDetails)
+                draft.markMedia(in: viewID, hasMedia: !attachments.isEmpty)
+                guard !openedDraft else { return }
+                openedDraft = true
                 // Copies left by a page that closed without sending.
                 Feedback.discardStale()
             }
-            .onChange(of: includeDetails) { _, on in
-                if on, context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { context = freshContext }
-            }
+            .onDisappear { draft.close(viewID); saveDraft() }
+            // The last letters typed, before the app is put away.
+            .onChange(of: scenePhase) { _, phase in if phase != .active { saveDraft() } }
+            #if os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in draft.saveBeforeQuitting() }
+            #endif
             .task(id: sent?.number) { await check() }
             #if DEBUG
             // `-qaFeedbackDraft <text>` fills in the message (typing on the TV's keyboard is slow), and
             // `-qaFeedbackSend 1` sends it, to the server named by `-qaFeedback <url>`; `-qaFeedbackAttach
             // <path>,<path>` adds those pictures or videos first. Once per launch: the page can appear more than once.
             .onAppear {
-                guard !Self.qaDrafted, let draft = UserDefaults.standard.string(forKey: "qaFeedbackDraft") else { return }
+                guard ownsDraft, !Self.qaDrafted, let draft = UserDefaults.standard.string(forKey: "qaFeedbackDraft") else { return }
                 Self.qaDrafted = true
-                message = draft
+                self.draft.message = draft
                 let paths = UserDefaults.standard.string(forKey: "qaFeedbackAttach")?.split(separator: ",").map(String.init) ?? []
                 Task {
                     for path in paths {
-                        if let attachment = try? await Feedback.attachment(from: URL(fileURLWithPath: path)) { attachments.append(attachment) }
+                        if let attachment = try? await Feedback.attachment(from: URL(fileURLWithPath: path)), ownsDraft {
+                            attachments.append(attachment)
+                            self.draft.attachmentsChanged(in: viewID, hasMedia: true)
+                        }
                     }
                     if UserDefaults.standard.bool(forKey: "qaFeedbackSend") { send() }
                 }
@@ -120,41 +229,47 @@ struct FeedbackView: View {
         #if os(tvOS)
         // The note goes under the rows: the hero's subtitle stops at three lines.
         TVSettingsSubpage(symbol: "bubble.left.and.text.bubble.right", title: L10n.text("Send Feedback")) {
-            TVSettingsSection(title: L10n.text("Feedback"), footer: [error ?? thanks, includeDetails || attachLog ? Self.attachedNote : nil, Self.note].compactMap { $0 }.joined(separator: "\n\n")) {
+            TVSettingsSection(title: L10n.text("Feedback"), footer: [displayedError ?? thanks, Self.attachedNote(details: includeDetails, log: attachLog), Self.note(details: includeDetails)].compactMap { $0 }.joined(separator: "\n\n")) {
                 TVSettingsAction(title: L10n.text("Type"), value: kind.title) {
                     let kinds = Feedback.Kind.allCases
-                    kind = kinds[((kinds.firstIndex(of: kind) ?? 0) + 1) % kinds.count]
+                    if ownsDraft { draft.kind = kinds[((kinds.firstIndex(of: kind) ?? 0) + 1) % kinds.count] }
                 }
-                TVSettingsField(title: L10n.text("Message"), text: $message, prose: true)
-                TVSettingsAction(title: sending ? sendingTitle : L10n.text("Send"), busy: sending, action: send)
-                    .disabled(sending || empty)
+                TVSettingsField(title: L10n.text("Message"), text: messageBinding, prose: true)
+                TVSettingsAction(title: isSending ? sendingTitle : L10n.text("Send"), busy: isSending, action: send)
+                    .disabled(isSending || empty)
                 SettingsLinkRow(symbol: "star.circle.fill", tint: Brand.amber, title: L10n.text("How Points Work")) { PointsGuideView(offersFeedback: false) }
             }
             // Typing a dozen lines with the remote is no way to edit them: the TV shows the details
             // and sends them or not.
             TVSettingsSection(title: L10n.text("Included Details"),
                               footer: [includeDetails ? context : "", Self.contextNote, Self.logNote].filter { !$0.isEmpty }.joined(separator: "\n\n")) {
-                TVSettingsToggle(title: L10n.text("Include Details"), isOn: $includeDetails)
-                TVSettingsToggle(title: L10n.text("Attach Diagnostic Log"), isOn: $attachLog)
+                TVSettingsToggle(title: L10n.text("Include Details"), isOn: includeDetailsBinding)
+                TVSettingsToggle(title: L10n.text("Attach Diagnostic Log"), isOn: attachLogBinding)
             }
-            if !history.isEmpty {
-                TVSettingsSection(title: L10n.text("Your Feedback"), footer: [detailsNote, latestReply].compactMap { $0 }.joined(separator: "\n\n")) {
-                    ForEach(history.prefix(Feedback.checked)) { item in
+            // One section per kind (#7173), each newest first. The chosen issue's section carries its reply and Add Details;
+            // with none chosen, the last section says when replies couldn't be checked.
+            let groups = Feedback.grouped(history)
+            ForEach(groups) { group in
+                let holdsReading = group.items.contains { $0.number == reading }
+                let footed = holdsReading || (reading == nil && group.kind == groups.last?.kind)
+                TVSettingsSection(title: "\(L10n.text("Your Feedback")) · \(group.kind.title) (\(group.items.count))",
+                                  footer: footed ? [detailsNote, latestReply].compactMap { $0 }.joined(separator: "\n\n") : nil) {
+                    ForEach(group.items) { item in
                         let status = statuses[item.number]
                         let unread = (status?.replies.count ?? 0) > item.seen
                         let tag = MemberTag.Kind(tier: status?.tier ?? item.tier)
                         let state = unread ? L10n.text("New Reply") : status?.progress.title
                         TVSettingsAction(title: "#\(item.number) \(item.title)",
                                          value: [tag?.title, state].compactMap { $0 }.joined(separator: " · "),
-                                         busy: checking && status == nil) {
+                                         busy: asking.contains(item.number) && status == nil) {
                             if reading != item.number { detailsDraft = ""; detailsNote = nil }
                             reading = item.number
                             read(item)
                         }
                     }
                     // Add Details to the chosen issue, when it is one this app can add to (#7234).
-                    if let item = history.first(where: { $0.number == reading }), item.key != nil {
-                        TVSettingsField(title: L10n.text("Add Details"), text: $detailsDraft, prose: true,
+                    if holdsReading, let item = group.items.first(where: { $0.number == reading }), item.key != nil {
+                        TVSettingsField(title: L10n.text("Reply"), text: $detailsDraft, prose: true,
                                         placeholder: L10n.text("What would you like to add?"))
                         TVSettingsAction(title: addingDetails ? L10n.text("Sending…") : L10n.text("Send"), value: "#\(item.number)", busy: addingDetails) {
                             addDetails(to: item)
@@ -165,9 +280,9 @@ struct FeedbackView: View {
             }
         }
         #else
-        FeedbackPage(kind: $kind, message: $message, context: $context, includeDetails: $includeDetails, freshContext: freshContext,
-                     sending: sending, sent: $sent, duplicate: alreadySent, error: error, send: send, attachments: $attachments, attachLog: $attachLog,
-                     progress: progress, history: history, statuses: statuses, checking: checking, checkFailed: checkFailed, read: read,
+        FeedbackPage(kind: kindBinding, message: messageBinding, context: contextBinding, includeDetails: includeDetailsBinding, freshContext: freshContext,
+                     sending: isSending, sent: $sent, duplicate: alreadySent, error: displayedError, send: send, attachments: attachmentsBinding, attachLog: attachLogBinding,
+                     progress: progress, history: history, statuses: statuses, checking: !asking.isEmpty, checkFailed: checkFailed, read: read, shown: shown,
                      refresh: { await check() })
         #endif
     }
@@ -179,22 +294,31 @@ struct FeedbackView: View {
         guard let reading, let status = statuses[reading] else { return nil }
         guard let reply = status.replies.last else { return L10n.text("No replies yet. They'll appear here.") }
         let text = String(Feedback.reply(reply.text).characters)
-        return "\(L10n.text("Developer")) · \(reply.date.formatted(date: .abbreviated, time: .shortened))\n"
+        return "\(L10n.text("Developer")) · \(reply.date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: L10n.locale)))\n"
             + (text.count > 600 ? String(text.prefix(599)) + "…" : text)
     }
     #endif
 
-    /// What was sent from here and how each issue is doing. A failure leaves what was shown before.
+    /// What was sent from here and how the newest are doing, with the older ones opened on this visit
+    /// (`Feedback.toCheck`). A failure leaves what was shown before.
     private func check() async {
         history = Feedback.sent()
-        guard !history.isEmpty else { return }
-        checking = true
-        defer { checking = false }
+        await ask(about: Feedback.toCheck(history, opened: opened))
+    }
+
+    /// Asks how `numbers` are doing and adds the answers to what is shown. False when the server couldn't be asked.
+    @discardableResult private func ask(about numbers: [Int]) async -> Bool {
+        let pending = numbers.filter { !asking.contains($0) }
+        guard !pending.isEmpty else { return true }
+        asking.formUnion(pending)
+        defer { asking.subtract(pending) }
         do {
-            statuses = try await Feedback.statuses(of: history.map(\.number))
+            statuses.merge(try await Feedback.statuses(of: pending)) { _, new in new }
             checkFailed = false
+            return true
         } catch {
             if !Task.isCancelled { checkFailed = true }
+            return false
         }
     }
 
@@ -207,7 +331,7 @@ struct FeedbackView: View {
             do {
                 try await Feedback.addDetails(text, to: item)
                 detailsDraft = ""
-                detailsNote = L10n.text("Added to issue #%lld.", item.number)
+                detailsNote = L10n.text("Added to issue #%@.", String(item.number))
                 await check()
             } catch {
                 detailsNote = error.localizedDescription
@@ -216,45 +340,82 @@ struct FeedbackView: View {
     }
     #endif
 
-    /// The viewer opened an issue: its replies so far are read.
+    /// The viewer opened an issue: its replies so far are read. One older than those asked about when the
+    /// page opened is asked about now, with the next ones of its kind (#7173), then marked read.
     private func read(_ item: Feedback.Sent) {
+        let numbers = Feedback.toCheck(opening: item.number, in: history, known: Set(statuses.keys).union(opened))
+        guard numbers.isEmpty else {
+            Task {
+                // Remembered only once asked, so a failed try is tried again when the row is opened again.
+                if await ask(about: numbers) { opened.formUnion(numbers) }
+                markRead(item)
+            }
+            return
+        }
+        markRead(item)
+    }
+
+    /// A row came on screen: one not asked about yet is, with the next ones of its kind, so every row looked at shows how
+    /// it is doing without being opened (#10315).
+    private func shown(_ item: Feedback.Sent) {
+        let numbers = Feedback.toCheck(opening: item.number, in: history, known: Set(statuses.keys).union(opened).union(asking))
+        guard !numbers.isEmpty else { return }
+        Task { if await ask(about: numbers) { opened.formUnion(numbers) } }
+    }
+
+    private func markRead(_ item: Feedback.Sent) {
         guard let count = statuses[item.number]?.replies.count, count != item.seen else { return }
         Feedback.markSeen(item.number, replies: count)
         history = Feedback.sent()
     }
 
     private func send() {
-        guard !sending, !empty else { return }
+        guard ownsDraft, !isSending, !empty else { return }
         sending = true; error = nil; sent = nil; progress = nil; alreadySent = false
+        // Capture everything the viewer approved before any await. A newer revision or another profile must not
+        // change this message, its kind, attachments or privacy choices while the log is being prepared.
         let combined = Feedback.combined(message, context: includeDetails ? context : "")
-        // An identical message sent again within minutes: show the issue it already opened, not a second one (#2322).
+        let revision = draft.revision, submittedKind = kind, submittedMedia = attachments, includeLog = attachLog
         if let existing = Feedback.duplicate(of: combined) {
             sent = Feedback.Issue(number: existing.number, url: existing.url, tier: existing.tier)
             alreadySent = true
-            message = ""; context = freshContext
+            // The hash ignores kind, media and some text differences. An older receipt is not proof that
+            // this exact draft was sent: keep the draft and any new attachments.
             sending = false
             return
         }
+        guard draft.beginSubmission(revision) else { sending = false; return }
         let show: @MainActor (Double) -> Void = { progress = $0 }
         Task {
-            defer { sending = false; progress = nil }
-            // The log as it is now: read only when sending.
-            let log = attachLog ? await Feedback.diagnosticLog() : nil
-            let files = attachments + (log.map { [$0] } ?? [])
+            defer { draft.endSubmission(revision); sending = false; progress = nil }
+            let log = includeLog ? await Feedback.diagnosticLog() : nil
+            guard ownsDraft, !Task.isCancelled else {
+                if let log { Feedback.discard([log]) }
+                return
+            }
+            let files = submittedMedia + (log.map { [$0] } ?? [])
             do {
-                sent = try await Feedback.send(combined, kind: kind, attachments: files) { value in
+                let submission = try await Feedback.submit(combined, kind: submittedKind, attachments: files) { value in
                     Task { @MainActor in show(value) }
                 }
+                if ownsDraft { sent = submission.issue; alreadySent = submission.alreadySent }
+                if submission.alreadySent {
+                    if let log { Feedback.discard([log]) } // no current media was submitted
+                    return
+                }
+                // The server also cuts over-limit messages: preserving the full draft prevents losing unsent text.
+                if submission.issue.number > 0, combined.utf16.count <= Feedback.limit {
+                    await draft.clearSubmitted(revision: revision, from: viewID, freshContext: ownsDraft ? freshContext : nil)
+                }
                 Feedback.discard(files)
-                attachments = []
-                message = ""
-                context = freshContext
-                // The message's point shows at once (#1564), not after the account's next refresh.
+                let sentIDs = Set(submittedMedia.map(\.id))
+                attachments.removeAll { sentIDs.contains($0.id) }
+                if ownsDraft { draft.markMedia(in: viewID, hasMedia: !attachments.isEmpty) }
                 await AccountStore.shared.refresh(force: true)
             } catch {
-                // The pictures and videos stay for another try; the log is read again then.
+                // A failed or cancelled send does not touch the draft, and the user-selected files stay for a retry.
                 if let log { Feedback.discard([log]) }
-                self.error = error.localizedDescription
+                if ownsDraft { self.error = error.localizedDescription }
             }
         }
     }
@@ -305,6 +466,7 @@ private struct FeedbackPage: View {
     let checking: Bool
     let checkFailed: Bool
     let read: (Feedback.Sent) -> Void
+    let shown: (Feedback.Sent) -> Void
     /// Asks again how the issues are doing, after something was added to one.
     let refresh: () async -> Void
     /// Chosen files still being prepared.
@@ -319,6 +481,7 @@ private struct FeedbackPage: View {
     #endif
     @FocusState private var editing: Bool
     @Environment(\.openURL) private var openURL
+    @State private var accounts = AccountStore.shared
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
@@ -353,8 +516,12 @@ private struct FeedbackPage: View {
                     form.transition(.opacity)
                 }
                 if !history.isEmpty {
-                    FeedbackHistory(history: history, statuses: statuses, checking: checking, failed: checkFailed, compact: compact, read: read,
+                    FeedbackHistory(history: history, statuses: statuses, checking: checking, failed: checkFailed, compact: compact, read: read, shown: shown,
                                     refresh: refresh)
+                }
+                // Signed in, what the account's other devices sent (#9435): this device keeps only its own above.
+                if let others = accounts.account?.feedback.issues(besides: history.map(\.number)), !others.isEmpty {
+                    FeedbackElsewhere(issues: others, compact: compact)
                 }
             }
             .padding(.horizontal, compact ? Layout.gutter : 32).padding(.top, compact ? 20 : 32).padding(.bottom, 40)
@@ -367,6 +534,7 @@ private struct FeedbackPage: View {
         .background { Backdrop() }
         #endif
         .screenTitle(L10n.text("Send Feedback"), width: Layout.settingsWidth)
+        .task { await accounts.refresh() }
         .sheet(item: $previewing) { attachment in
             FeedbackAttachmentPreview(attachment: attachment)
         }
@@ -415,7 +583,7 @@ private struct FeedbackPage: View {
                     FeedbackKindCard(kind: option, selected: option == kind, compact: compact) { kind = option; editing = true }
                 }
             }
-            if includeDetails || attachLog { attachedBanner }
+            if let note = FeedbackComposer.attachedNote(details: includeDetails, log: attachLog) { attachedBanner(note) }
             composer
             included
             if let error = error ?? attachError {
@@ -433,8 +601,8 @@ private struct FeedbackPage: View {
     }
 
     /// Above the composer, so it is read before Send: what is attached and how to turn it off (#6010).
-    private var attachedBanner: some View {
-        Label(FeedbackView.attachedNote, systemImage: "info.circle.fill")
+    private func attachedBanner(_ note: String) -> some View {
+        Label(note, systemImage: "info.circle.fill")
             .font(compact ? .footnote : .callout)
             .foregroundStyle(.primary)
             .fixedSize(horizontal: false, vertical: true)
@@ -647,7 +815,7 @@ private struct FeedbackPage: View {
                     .background { Self.card.fill(Self.fill) }
                     .overlay { Self.card.strokeBorder(Color.primary.opacity(0.08)) }
             }
-            Text(FeedbackView.contextNote).font(compact ? .footnote : .callout).foregroundStyle(.secondary)
+            Text(FeedbackComposer.contextNote).font(compact ? .footnote : .callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Toggle(isOn: $attachLog) {
                 Label(L10n.text("Attach Diagnostic Log"), systemImage: "doc.text.magnifyingglass")
@@ -658,7 +826,7 @@ private struct FeedbackPage: View {
             #endif
             .settingsSwitch()
             .padding(.top, 6)
-            Text(FeedbackView.logNote).font(compact ? .footnote : .callout).foregroundStyle(.secondary)
+            Text(FeedbackComposer.logNote).font(compact ? .footnote : .callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 4)
@@ -680,9 +848,9 @@ private struct FeedbackPage: View {
                 }
                 VStack(alignment: .leading, spacing: 8) { app; system; model; lang }
             }
-            Label(FeedbackView.note, systemImage: "globe").font(compact ? .footnote : .callout).foregroundStyle(.secondary)
+            Label(FeedbackComposer.note(details: includeDetails), systemImage: "globe").font(compact ? .footnote : .callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Label(FeedbackView.mediaNote, systemImage: "photo.on.rectangle").font(compact ? .footnote : .callout).foregroundStyle(.secondary)
+            Label(FeedbackComposer.mediaNote, systemImage: "photo.on.rectangle").font(compact ? .footnote : .callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Link(destination: Support.telegram) {
                 Label(L10n.text("Prefer to chat? Join the Telegram group."), systemImage: "paperplane")
@@ -718,7 +886,7 @@ private struct FeedbackPage: View {
                 .shadow(color: .green.opacity(0.45), radius: 18, y: 6)
                 .padding(.bottom, 4)
             Text(L10n.text("Thank You!")).font(.title2.weight(.bold))
-            Text(L10n.text(duplicate ? "Already sent as issue #%lld on GitHub." : "Your feedback is now issue #%lld on GitHub.", issue.number)).font(compact ? .body : .title3).foregroundStyle(.secondary)
+            Text(L10n.text(duplicate ? "Already sent as issue #%@ on GitHub." : "Your feedback is now issue #%@ on GitHub.", String(issue.number))).font(compact ? .body : .title3).foregroundStyle(.secondary)
             if let tag = MemberTag.Kind(tier: issue.tier) {
                 let note = Text(tag.note).font(.subheadline).foregroundStyle(.secondary)
                 // One line when it fits; otherwise the tag over the words, so they don't wrap beside it.
@@ -891,8 +1059,9 @@ private struct PickedFile: Transferable {
 }
 #endif
 
-/// Your Feedback: the issues sent from here, newest first, each with how it is doing. Opening one shows
-/// the developer's replies and marks them read; a dot marks an issue with replies not read yet.
+/// Your Feedback: the issues sent from here, by kind (Problems, Suggestions, Other, #7173), each newest
+/// first with how it is doing. A kind's header folds it away. Opening an issue shows the developer's
+/// replies and marks them read; a dot marks an issue, or a folded kind, with replies not read yet.
 private struct FeedbackHistory: View {
     let history: [Feedback.Sent]
     let statuses: [Int: Feedback.Status]
@@ -900,9 +1069,11 @@ private struct FeedbackHistory: View {
     let failed: Bool
     let compact: Bool
     let read: (Feedback.Sent) -> Void
+    let shown: (Feedback.Sent) -> Void
     let refresh: () async -> Void
     @State private var open: Int?
-    @Environment(\.openURL) private var openURL
+    /// The kinds folded away, for this visit only.
+    @State private var folded: Set<Feedback.Kind> = []
     private static let card = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
     var body: some View {
@@ -914,24 +1085,56 @@ private struct FeedbackHistory: View {
                 if checking { ProgressView().appControlSize(.small) }
             }
             .padding(.horizontal, 4)
-            VStack(spacing: 0) {
-                ForEach(history.prefix(Feedback.checked)) { item in
-                    if item.id != history.first?.id { Divider().padding(.leading, compact ? 12 : 14) }
-                    row(item)
+            ForEach(Feedback.grouped(history)) { group in
+                header(group)
+                if !folded.contains(group.kind) {
+                    // Lazy, so a row is asked about when it is scrolled to and not all hundred at once.
+                    LazyVStack(spacing: 0) {
+                        ForEach(group.items) { item in
+                            if item.id != group.items.first?.id { Divider().padding(.leading, compact ? 12 : 14) }
+                            row(item).onAppear { shown(item) }
+                        }
+                    }
+                    #if os(iOS)
+                    .background { SettingsStyle.glassPlate(radius: 14) }
+                    #else
+                    .background { Self.card.fill(FeedbackPage.fill) }
+                    .overlay { Self.card.strokeBorder(Color.primary.opacity(0.08)) }
+                    #endif
                 }
             }
-            #if os(iOS)
-            .background { SettingsStyle.glassPlate(radius: 14) }
-            #else
-            .background { Self.card.fill(FeedbackPage.fill) }
-            .overlay { Self.card.strokeBorder(Color.primary.opacity(0.08)) }
-            #endif
             if failed {
                 Text(L10n.text("Couldn't check for replies. Please try again later."))
                     .font(compact ? .footnote : .callout).foregroundStyle(.secondary).padding(.horizontal, 4)
             }
         }
         .animation(.easeOut(duration: 0.2), value: open)
+        .animation(.easeOut(duration: 0.2), value: folded)
+    }
+
+    /// A kind's name and how many were sent; a tap folds or unfolds it.
+    private func header(_ group: Feedback.Group) -> some View {
+        let isFolded = folded.contains(group.kind)
+        return Button {
+            if isFolded { folded.remove(group.kind) } else { folded.insert(group.kind) }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: group.kind.symbol).foregroundStyle(group.kind.tint)
+                Text(group.kind.title).font(.subheadline.weight(.semibold))
+                Text(verbatim: "\(group.items.count)").font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+                // Replies not read yet are hidden in a folded kind: the dot says so.
+                if isFolded, group.unread(statuses) > 0 {
+                    Circle().fill(systemAccent).frame(width: 8, height: 8).accessibilityLabel(L10n.text("New Reply"))
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(isFolded ? 0 : 90))
+            }
+            .padding(.horizontal, 4).padding(.top, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(.isHeader)
     }
 
     private func row(_ item: Feedback.Sent) -> some View {
@@ -950,7 +1153,7 @@ private struct FeedbackHistory: View {
                         Text(item.title).font(compact ? .subheadline.weight(.medium) : .body.weight(.medium))
                             .lineLimit(expanded ? nil : 1)
                         HStack(spacing: 6) {
-                            Text(verbatim: "#\(item.number) · \(item.date.formatted(date: .abbreviated, time: .omitted))")
+                            Text(verbatim: "#\(item.number) · \(item.date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: L10n.locale)))")
                                 .font(.caption).foregroundStyle(.secondary)
                             if let tag { MemberTag(kind: tag).accessibilityLabel(tag.note) }
                         }
@@ -970,42 +1173,74 @@ private struct FeedbackHistory: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            if expanded { replies(item, status, tag: tag) }
+            if expanded {
+                FeedbackThread(item: item, status: status, tag: tag, compact: compact, refresh: refresh)
+                    .padding(.leading, compact ? 0 : 26)
+            }
         }
         .padding(compact ? 12 : 14)
     }
+}
 
-    private func replies(_ item: Feedback.Sent, _ status: Feedback.Status?, tag: MemberTag.Kind?) -> some View {
+/// Only fetch a conversation when its account row is expanded.
+struct AccountFeedbackThread: View {
+    let item: Feedback.Sent
+    @State private var status: Feedback.Status?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if failed {
+                Text(L10n.text("Couldn't check for replies. Please try again later.")).foregroundStyle(.secondary)
+            } else if status == nil {
+                ProgressView().appControlSize(.small)
+            }
+            FeedbackThread(item: item, status: status, tag: nil, compact: true, refresh: refresh)
+        }
+        .task(id: item.number) { await refresh() }
+    }
+
+    private func refresh() async {
+        let result = try? await Feedback.statuses(of: [item.number])[item.number]
+        guard !Task.isCancelled else { return }
+        failed = result == nil
+        if let result {
+            status = result
+            Feedback.markSeen(item.number, replies: result.replies.count)
+        }
+    }
+}
+
+private struct FeedbackThread: View {
+    let item: Feedback.Sent
+    let status: Feedback.Status?
+    let tag: MemberTag.Kind?
+    let compact: Bool
+    let refresh: () async -> Void
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let tag {
                 Label(tag.note, systemImage: "bolt.fill").font(.footnote.weight(.medium)).foregroundStyle(tag.accent)
             }
-            if let replies = status?.replies, !replies.isEmpty {
-                ForEach(replies, id: \.self) { reply in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: "\(L10n.text("Developer")) · \(reply.date.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        Text(Feedback.reply(reply.text)).font(compact ? .callout : .body)
-                            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(compact ? 10 : 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-            } else {
+            let messages = status?.conversation ?? []
+            if messages.isEmpty && status != nil {
                 Text(L10n.text("No replies yet. They'll appear here.")).font(.callout).foregroundStyle(.secondary)
             }
-            // What the viewer added later (Add Details), as it was posted.
-            ForEach(status?.details ?? [], id: \.self) { detail in
+            ForEach(messages.indices, id: \.self) { index in
+                let message = messages[index]
+                let author = message.fromSender ? L10n.text("You") : L10n.text("Developer")
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: "\(L10n.text("You")) · \(detail.date.formatted(date: .abbreviated, time: .shortened))")
+                    Text(verbatim: "\(author) · \(message.reply.date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: L10n.locale)))")
                         .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Text(Feedback.reply(detail.text)).font(compact ? .callout : .body)
+                    Text(Feedback.reply(message.reply.text)).font(compact ? .callout : .body)
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(compact ? 10 : 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(systemAccent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(message.fromSender ? systemAccent.opacity(0.08) : Color.primary.opacity(0.04),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             if item.key != nil {
                 FeedbackDetailsComposer(item: item, compact: compact, refresh: refresh)
@@ -1013,11 +1248,73 @@ private struct FeedbackHistory: View {
             Button { openURL(item.url) } label: { Label(L10n.text("View on GitHub"), systemImage: "arrow.up.right") }
                 .buttonStyle(.borderless).font(.callout)
         }
-        .padding(.leading, compact ? 0 : 26)
     }
 }
 
-/// Add Details (#7234, #6980): more words and pictures for an issue already sent, posted under it as a comment. Folded
+/// Feedback the signed-in account sent from other devices (#9435), as Settings › Account › Your Feedback lists it: what it
+/// was, when, and how it's doing. The replies are kept with the device that sent it, so a row opens the issue itself.
+private struct FeedbackElsewhere: View {
+    let issues: [Account.Feedback.Issue]
+    let compact: Bool
+    @State private var showsAll = false
+    @Environment(\.openURL) private var openURL
+    private static let card = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    private static let first = 10
+
+    var body: some View {
+        let shown = showsAll ? issues : Array(issues.prefix(Self.first))
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label(L10n.text("Your Feedback") + " · " + L10n.text("Account"), systemImage: "person.crop.circle")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                Text(verbatim: "\(issues.count)").font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+            }
+            .padding(.horizontal, 4)
+            VStack(spacing: 0) {
+                ForEach(shown) { issue in
+                    if issue.id != shown.first?.id { Divider().padding(.leading, compact ? 12 : 14) }
+                    row(issue)
+                }
+            }
+            #if os(iOS)
+            .background { SettingsStyle.glassPlate(radius: 14) }
+            #else
+            .background { Self.card.fill(FeedbackPage.fill) }
+            .overlay { Self.card.strokeBorder(Color.primary.opacity(0.08)) }
+            #endif
+            if shown.count < issues.count {
+                Button(L10n.text("Show All")) { showsAll = true }
+                    .buttonStyle(.borderless).font(.callout).padding(.horizontal, 4)
+                    .accessibilityIdentifier("feedback.elsewhere.all")
+            }
+        }
+        .accessibilityIdentifier("feedback.elsewhere")
+    }
+
+    private func row(_ issue: Account.Feedback.Issue) -> some View {
+        let day = Date(timeIntervalSince1970: issue.sent).formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: L10n.locale))
+        let tint = AccountView.statusTint(issue.status)
+        return Button {
+            if let url = URL(string: "https://github.com/jo32/tvbox-silicon/issues/\(issue.number)") { openURL(url) }
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: AccountView.statusSymbol(issue.status)).foregroundStyle(tint)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(issue.title.isEmpty ? L10n.text("Feedback #%lld", issue.number) : issue.title)
+                        .font(compact ? .subheadline.weight(.medium) : .body.weight(.medium)).lineLimit(1)
+                    Text(verbatim: issue.title.isEmpty ? day : "#\(issue.number) · \(day)").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                StatusPill(text: AccountView.statusText(issue.status), tint: tint)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(compact ? 12 : 14)
+    }
+}
+
+/// Add Details (#7234, #6980, #8800): more words, pictures and videos for an issue already sent, posted under it as a comment. Folded
 /// into one button until asked for; the editor and its pictures stay in the row, with no sheet over the page.
 private struct FeedbackDetailsComposer: View {
     let item: Feedback.Sent
@@ -1031,6 +1328,8 @@ private struct FeedbackDetailsComposer: View {
     @State private var progress: Double?
     @State private var error: String?
     @State private var added = false
+    /// The picture the viewer tapped in the strip, shown at full size, as in the first message (#10540).
+    @State private var previewing: Feedback.Attachment?
     #if os(iOS)
     @State private var picked: [PhotosPickerItem] = []
     #else
@@ -1047,12 +1346,12 @@ private struct FeedbackDetailsComposer: View {
                 editor
             } else {
                 Button { editing = true; added = false; focused = true } label: {
-                    Label(L10n.text("Add Details"), menuIcon: "square.and.pencil")
+                    Label(L10n.text("Reply"), menuIcon: "square.and.pencil")
                 }
                 .buttonStyle(.borderless).font(.callout)
                 .accessibilityIdentifier("feedback.details.add")
                 if added {
-                    Label(L10n.text("Added to issue #%lld.", item.number), systemImage: "checkmark.circle.fill")
+                    Label(L10n.text("Added to issue #%@.", String(item.number)), systemImage: "checkmark.circle.fill")
                         .font(.footnote).foregroundStyle(.green)
                 }
             }
@@ -1061,6 +1360,9 @@ private struct FeedbackDetailsComposer: View {
             }
         }
         .onDisappear { if !sending { Feedback.discard(pictures) } }
+        .sheet(item: $previewing) { attachment in
+            FeedbackAttachmentPreview(attachment: attachment)
+        }
     }
 
     private var editor: some View {
@@ -1084,7 +1386,8 @@ private struct FeedbackDetailsComposer: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(pictures) { picture in
-                            FeedbackAttachmentTile(attachment: picture, side: 56, removable: !sending, preview: nil) {
+                            FeedbackAttachmentTile(attachment: picture, side: 56, removable: !sending,
+                                                   preview: picture.kind == .image ? { previewing = picture } : nil) {
                                 Feedback.discard([picture])
                                 pictures.removeAll { $0.id == picture.id }
                             }
@@ -1114,16 +1417,16 @@ private struct FeedbackDetailsComposer: View {
                 .accessibilityIdentifier("feedback.details.send")
             }
             .font(.callout)
-            Text(FeedbackView.mediaNote).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(FeedbackComposer.mediaNote).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    /// Pictures only: from Photos on iPhone and iPad, from files on the Mac. Each is made at most 2000 px a side
-    /// (`Feedback.attachment`).
+    /// Pictures and videos (#8800), as a first message takes: from Photos on iPhone and iPad, from files on the Mac.
+    /// Each picture is made at most 2000 px a side (`Feedback.attachment`).
     @ViewBuilder private var pictureButton: some View {
-        let label = Label(L10n.text("Add Pictures"), menuIcon: "photo")
+        let label = Label(L10n.text("Add Photos or Videos"), menuIcon: "photo")
         #if os(iOS)
-        PhotosPicker(selection: $picked, maxSelectionCount: max(room, 1), selectionBehavior: .ordered, matching: .images,
+        PhotosPicker(selection: $picked, maxSelectionCount: max(room, 1), selectionBehavior: .ordered, matching: .any(of: [.images, .videos]),
                      preferredItemEncoding: .current) { label }
             .buttonStyle(.borderless)
             .disabled(room <= 0 || sending)
@@ -1136,7 +1439,7 @@ private struct FeedbackDetailsComposer: View {
         Button { importing = true } label: { label }
             .buttonStyle(.borderless)
             .disabled(room <= 0 || sending)
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.image, .movie], allowsMultipleSelection: true) { result in
                 guard case .success(let urls) = result else { return }
                 add(urls.map { url -> @Sendable () async throws -> URL? in { url } })
             }
@@ -1158,9 +1461,7 @@ private struct FeedbackDetailsComposer: View {
                         PickedFile.remove(url)
                         #endif
                     }
-                    let picture = try await Feedback.attachment(from: url)
-                    guard picture.kind == .image else { Feedback.discard([picture]); throw Feedback.Failure.unsupportedAttachment }
-                    pictures.append(picture)
+                    pictures.append(try await Feedback.attachment(from: url))
                 } catch {
                     self.error = error.localizedDescription
                 }

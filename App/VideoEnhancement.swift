@@ -108,6 +108,36 @@ enum VideoEnhancement {
     }
 }
 
+#if !os(tvOS)
+/// Whether Low Power Mode is on, for the views that say what it pauses.
+@MainActor @Observable final class LowPowerMode {
+    static let shared = LowPowerMode()
+    private(set) var isOn = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    private init() {
+        // Posted on any thread.
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { _ in
+            Task { @MainActor in LowPowerMode.shared.isOn = ProcessInfo.processInfo.isLowPowerModeEnabled }
+        }
+    }
+}
+
+/// Under the picture switches while Low Power Mode pauses them (`VideoEnhancer.allowed`): a switch stayed on with nothing
+/// to say why the video wasn't smoother. Nothing while Low Power Mode or every switch is off.
+struct EnhancementPausedNote: View {
+    @AppStorage(VideoEnhancement.upscaleKey) private var upscales = false
+    @AppStorage(VideoEnhancement.smoothKey) private var smooths = false
+    @AppStorage(VideoEnhancement.hdrKey) private var converts = false
+
+    var body: some View {
+        if VideoEnhancement.offered, upscales || smooths || converts, LowPowerMode.shared.isOn {
+            Label(L10n.text("Low Power Mode is on, so Smooth Motion, Sharper Picture and SDR to HDR are paused."), systemImage: "battery.25percent")
+                .accessibilityIdentifier("enhancement.lowPower")
+        }
+    }
+}
+#endif
+
 struct VideoEnhancementOptions: Equatable, Sendable {
     var upscale = false
     /// Apple's scaler, or the model chains of Anime4K or Waifu2x, best first: a device that can't keep up with one
@@ -315,7 +345,7 @@ private protocol EnhancementEngine: AnyObject, Sendable {
         #endif
         let current = (next.upscale || next.smooth || next.hdr) ? player.currentItem : nil
         if current !== item || (current != nil && output == nil) {
-            if let item, let output { item.remove(output) }
+            if let item, let output { item.keepingPlace { item.remove(output) } }
             if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
             jumpObserver = nil
             item = current; output = nil
@@ -326,7 +356,7 @@ private protocol EnhancementEngine: AnyObject, Sendable {
                     kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                     kCVPixelBufferIOSurfacePropertiesKey as String: [String: String](),
                     kCVPixelBufferMetalCompatibilityKey as String: true])
-                current.add(made)
+                current.keepingPlace { current.add(made) }
                 output = made
                 jumpObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: current, queue: .main) { [weak engine] _ in
                     engine?.discontinuity()
@@ -528,6 +558,38 @@ private protocol EnhancementEngine: AnyObject, Sendable {
 }
 #endif
 
+extension AVPlayerItem {
+    /// Adds or removes a video output without losing the place. AVPlayer rebuilds the item's picture for it, and some
+    /// files (IMDb's trailers) then start over from 0, as long as nothing was sought in them (#6849). The jump comes
+    /// 0.1–0.2 s later: going back to where it was takes one seek, which every other video is spared.
+    @MainActor func keepingPlace(_ change: () -> Void) {
+        let place = currentTime()
+        guard status == .readyToPlay, place.seconds.isFinite, place.seconds > 1 else { return change() }
+        let watch = PlaceWatch()
+        watch.token = NotificationCenter.default.addObserver(forName: AVPlayerItem.timeJumpedNotification, object: self, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, watch.token != nil, self.currentTime().seconds < 0.5 else { return }
+                watch.end()
+                Diagnostics.shared.record(.info, "player", "output change went back to the start, returning to \(Int(place.seconds))s")
+                self.seek(to: place, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: nil)
+            }
+        }
+        change()
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            watch.end()
+        }
+    }
+
+    @MainActor private final class PlaceWatch {
+        var token: NSObjectProtocol?
+        func end() {
+            if let token { NotificationCenter.default.removeObserver(token) }
+            token = nil
+        }
+    }
+}
+
 /// Where the enhanced picture is drawn: the session's layer, sized to the player's own picture.
 struct EnhancedVideoSurface: View {
     let enhancer: VideoEnhancer
@@ -648,6 +710,8 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
     private var previous: Frame?
     /// Seconds between source frames.
     private var interval: Double?
+    /// Whether the frames come too fast on screen to smooth, decided with hysteresis (#7224).
+    private var rateGate = SmoothMotionGate()
     private var hdr = false
     private var scaler: Stage?
     private var interpolator: Stage?
@@ -777,6 +841,7 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
             self.output = output
             timebaseReady = false
             previous = nil; interval = nil; lastFormat = nil; hdr = false; slow = 0; workBudget = 1280 * 720
+            rateGate = SmoothMotionGate()
             limitedFor = 0; smoothingRuledOut = false
             scaler = nil; interpolator = nil; aiScaler = nil; wantedAI = nil; refused = []
             convertFailures = 0; convertRuledOut = false
@@ -884,6 +949,7 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
             if let known { workBudget = min(workBudget, known) }
             else if options.smooth { note("smooth \(width)x\(height) skipped: too slow on this device earlier") }
         }
+        rateGate.update(shownInterval: shownInterval, now: CACurrentMediaTime())
         let work = workSize(width: width, height: height)
         prepare(width: width, height: height, work: work, format: CVPixelBufferGetPixelFormatType(frame.buffer))
         if previous == nil { gridOrigin = frame.time.seconds }
@@ -967,8 +1033,8 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
 
     /// Whether the source is slow enough to gain from in-between frames (24–30 fps, up to 47).
     private var smoothable: Bool {
-        guard let interval, let shown = shownInterval else { return false }
-        return shown > 1 / 47.0 && interval < 1 / 18.0
+        guard let interval, rateGate.tooFast == false else { return false }
+        return interval < 1 / 18.0
     }
 
     /// Seconds between source frames on screen: played faster, they come closer together, and 30 fps at 2x already
@@ -1213,7 +1279,8 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
         if aiScaler?.key != ai?.key { aiScaler = nil }
         if let ai, aiScaler == nil { startAI(ai.key, models: ai.models, width: width, height: height) }
         let scaleKey = factor.map { "scale \(width)x\(height) x\($0)" }
-        let tooFast = shownInterval.map { $0 <= 1 / 47.0 } ?? false
+        // Not one frame gap but the gate decides, or one late frame at 2x rebuilt the interpolator (#7224); none until it has.
+        let tooFast = rateGate.tooFast ?? true
         let smoothKey = options.smooth && !tooFast && !smoothingRuledOut && Self.interpolationFits(width: work.width, height: work.height)
             ? "smooth \(work.width)x\(work.height)\(work != (width, height) ? " from \(width)x\(height)" : "")" : nil
         wanted = (scaleKey, smoothKey)
@@ -1449,7 +1516,7 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
         let average = counts.frames > 0 ? counts.busy / Double(counts.frames) * 1000 : 0
         let parts = [scaler?.key, aiScaler?.key, interpolator?.key, status.converting ? "sdr to hdr" : nil, hdr ? "hdr" : nil].compactMap { $0 }
         return (parts.isEmpty ? "idle" : parts.joined(separator: ", "))
-            + String(format: " · %.1f → %.1f fps", interval.map { 1 / $0 } ?? 0, drawnRate)
+            + String(format: " · %.1f → %.1f fps", interval.map { 1 / $0 } ?? 0.0, drawnRate)
             + rendererState
             + (options.mark ? String(format: " · displayed %.1f fps · mid-prev %.1f mid-next %.1f prev-next %.1f", probe.rate,
                                      distance.previous / Double(max(1, distance.count)), distance.current / Double(max(1, distance.count)),
@@ -1459,7 +1526,7 @@ private final class EnhancementPipeline: EnhancementEngine, @unchecked Sendable 
                             timing.interpolate / Double(max(1, counts.frames)) * 1000, timing.compose / Double(max(1, counts.frames)) * 1000,
                             timing.scale / Double(max(1, counts.frames)) * 1000, timing.convert / Double(max(1, counts.frames)) * 1000)
             + String(format: " · in %d shown %d late %d failed %d cuts %d (max %.2f/%.0f) · %.1f ms, lead %.0f ms", counts.frames, counts.shown, counts.late,
-                            counts.failed, counts.cuts, changeMax.histogram, changeMax.difference, average, counts.shown > 0 ? counts.lead / Double(counts.shown) * 1000 : 0)
+                            counts.failed, counts.cuts, changeMax.histogram, changeMax.difference, average, counts.shown > 0 ? counts.lead / Double(counts.shown) * 1000 : 0.0)
     }
 }
 
@@ -1958,15 +2025,22 @@ struct TVHDRStrengthRow: View {
 struct PlayerHDRMenu: View {
     @AppStorage(VideoEnhancement.hdrKey) private var converts = false
     @AppStorage(HDRStrength.key) private var stored = HDRStrength.standard.rawValue
+    /// The choices alone, as a list on the player panel's page (`PlayerPanel`).
+    var inline = false
 
     var body: some View {
         let chosen: HDRStrength? = converts ? HDRStrength.stored(stored) : nil
+        let picker = Picker(L10n.text("SDR to HDR"), selection: Binding(get: { chosen }, set: { PlayerHDR.choose($0) })) {
+            Text(L10n.text("Off")).tag(HDRStrength?.none)
+            ForEach(HDRStrength.allCases) { Text($0.title).tag(Optional($0)) }
+        }
+        .pickerStyle(.inline)
+        if inline { picker.accessibilityIdentifier("player.sdrToHDR") } else { menu(picker, chosen: chosen) }
+    }
+
+    private func menu(_ picker: some View, chosen: HDRStrength?) -> some View {
         Menu {
-            Picker(L10n.text("SDR to HDR"), selection: Binding(get: { chosen }, set: { PlayerHDR.choose($0) })) {
-                Text(L10n.text("Off")).tag(HDRStrength?.none)
-                ForEach(HDRStrength.allCases) { Text($0.title).tag(Optional($0)) }
-            }
-            .pickerStyle(.inline)
+            picker
         } label: {
             Label {
                 Text(L10n.text("SDR to HDR"))

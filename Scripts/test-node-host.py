@@ -70,6 +70,25 @@ exports.start = async () => {
   server.listen();
 };
 ''')
+    # A bundle that prints its own log, longer each time, until its heap is full. Handing that text to the main thread as a
+    # message is what ran out in #9779's crash (Message::Serialize), and V8 then ended the whole host. 60 MB of text at most.
+    (job / 'journal').mkdir()
+    (job / 'journal' / 'index.js').write_text('''
+exports.start = async () => {
+  const server = globalThis.catServerFactory(async (req, res) => {
+    for await (const ignored of req) {}
+    if (req.url.endsWith('/init')) { res.end('{}'); return; }
+    let journal = '';
+    for (let turn = 0; turn < 30; turn++) {
+      for (let i = 0; i < 100000; i++) journal += 'line of output number';
+      console.log(journal);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    res.end('{}');
+  });
+  server.listen();
+};
+''')
     (job / 'grow').mkdir()
     (job / 'grow' / 'index.js').write_text('''
 exports.start = async () => {
@@ -79,6 +98,33 @@ exports.start = async () => {
     if (req.url.includes('/grow/')) { const kept = []; for (;;) kept.push(new Array(100000).fill(kept.length)); }
     res.writeHead(200, {'content-type': 'application/json'});
     res.end(JSON.stringify({list: [{vod_id: 'ok', vod_name: 'Alive'}]}));
+  });
+  server.listen();
+};
+''')
+    # A bundle that tries to start a process, in a worker that takes itself for an iPhone or Apple TV one: every way of
+    # starting one must fail with an error the bundle can catch. On Apple TV Node aborted the app instead (#8220).
+    (job / 'ios.cjs').write_text('''
+const { workerData } = require('node:worker_threads');
+if (workerData?.bundle?.includes('/starts/')) Object.defineProperty(process, 'platform', { value: 'ios' });
+''')
+    (job / 'starts').mkdir()
+    (job / 'starts' / 'index.js').write_text('''
+const cp = require('child_process');
+exports.start = async () => {
+  const named = await import('node:child_process');
+  const ways = { spawn: () => cp.spawn('true'), exec: () => cp.exec('true'), execFile: () => cp.execFile('true'),
+                 fork: () => cp.fork('none.js'), named: () => named.spawn('true'),
+                 spawnSync: () => cp.spawnSync('true'), execSync: () => cp.execSync('true'),
+                 execFileSync: () => cp.execFileSync('true'), namedSync: () => named.spawnSync('true') };
+  const server = globalThis.catServerFactory(async (req, res) => {
+    for await (const ignored of req) {}
+    if (req.url.endsWith('/init')) { res.end('{}'); return; }
+    const list = Object.entries(ways).map(([way, start]) => {
+      try { start().on('error', () => {}); return {vod_id: way, vod_name: 'started'}; } catch (e) { return {vod_id: way, vod_name: e.code}; }
+    });
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({list}));
   });
   server.listen();
 };
@@ -121,6 +167,19 @@ exports.start = async () => {
   server.listen();
 };
 ''')
+    # A bundle that reads its sites from the settings beside it.
+    (job / 'settings').mkdir()
+    (job / 'settings' / 'index.js').write_text('''
+exports.start = async config => {
+  const server = globalThis.catServerFactory(async (req, res) => {
+    for await (const ignored of req) {}
+    try { res.end(JSON.stringify({list: req.url.endsWith('/init') ? [] : config.sites.list})); }
+    catch (error) { res.writeHead(500); res.end(JSON.stringify({message: error.message})); }
+  });
+  server.listen();
+};
+''')
+    (job / 'given.config.js').write_text("exports.default = {sites: {list: [{vod_id: 'a', vod_name: 'Given'}]}};")
     # Bundles that take a second to answer a search, with a media route that streams for two seconds. The host runs with
     # YINGXIA_NODE_WORKERS=2: only two bundles' workers run at a time (#2956).
     for name in ('slow1', 'slow2', 'slow3'):
@@ -141,9 +200,47 @@ exports.start = async () => {
   server.listen();
 };
 ''')
+    # A bundle that prints far more than the host's own heap holds. Node passed a worker's output through that heap, and the
+    # host, which is the app on iPhone, ended with it (#9249). The host gets 64 MB here, its workers 768 MB.
+    (job / 'prints').mkdir()
+    (job / 'prints' / 'index.js').write_text('''
+exports.start = async () => {
+  const server = globalThis.catServerFactory(async (req, res) => {
+    for await (const ignored of req) {}
+    if (req.url.endsWith('/init')) { res.end('{}'); return; }
+    const text = 'x'.repeat(1 << 20);
+    for (let i = 0; i < 100; i++) { console.log(text); process.stdout.write(text); process.stderr.write(Buffer.from(text)); }
+    res.writeHead(200, {'content-type': 'application/json'});
+    res.end(JSON.stringify({list: [{vod_id: 'ok', vod_name: 'Printed'}]}));
+  });
+  server.listen();
+};
+''')
+    (job / 'heap.cjs').write_text("require('node:v8').setFlagsFromString('--max-old-space-size=768');")
+    with (job / 'prints.log').open('w') as log:
+        process = subprocess.Popen([node, '--max-old-space-size=64', '--require', str(job / 'heap.cjs'), str(root / 'Runtime/NodeHost/main.mjs'),
+                                    str(job / 'prints.json'), str(job / 'relisten')], stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 10
+            while not (job / 'prints.json').exists():
+                assert process.poll() is None and time.monotonic() < deadline, 'the host did not start'
+                time.sleep(.02)
+            config = json.loads((job / 'prints.json').read_text())
+            for _ in range(2):
+                req = urllib.request.Request(f'http://127.0.0.1:{config["port"]}/call', headers={'x-yingxia-token': config['token']},
+                                             data=json.dumps(dict(bundle=str(job / 'prints' / 'index.js'), api='http://127.0.0.1:1/index.js',
+                                                                  profile=str(job / 'profile'), params={'catPawOpen': '/spider/ok/3', 'wd': 'test'})).encode())
+                envelope = json.load(urllib.request.urlopen(req, timeout=60))
+                assert 'Printed' in envelope.get('result', ''), envelope
+                time.sleep(1)
+                assert process.poll() is None, f'a bundle that prints a lot ended the host ({process.returncode})'
+        finally:
+            process.kill()
+            process.wait(timeout=5)
+        assert (job / 'prints.log').stat().st_size >= 600 << 20, 'what the bundle printed is missing'
     control = job / 'control.json'
     with (job / 'host.log').open('w') as log:
-        process = subprocess.Popen([node, str(job / 'runner.mjs'), str(root / 'Runtime/NodeHost/main.mjs'),
+        process = subprocess.Popen([node, '--require', str(job / 'ios.cjs'), str(job / 'runner.mjs'), str(root / 'Runtime/NodeHost/main.mjs'),
                                     str(control), str(job / 'relisten')], stdout=log, stderr=log,
                                    env={**os.environ, 'YINGXIA_NODE_HEAP_MB': '64', 'YINGXIA_NODE_WORKERS': '2'})
         try:
@@ -173,8 +270,16 @@ exports.start = async () => {
             assert process.poll() is None, (job / 'host.log').read_text()
             envelope = call(job / 'index.js', '/spider/http/3')
             assert 'error' not in envelope, envelope
+            envelope = call(job / 'journal' / 'index.js', '/spider/journal/3')
+            assert process.poll() is None, f'a bundle printing a long log ended the host ({process.returncode})'
+            assert 'ran out of memory' in envelope.get('error', ''), envelope
             envelope = call(job / 'grow' / 'index.js', '/spider/ok/3')
             assert json.loads(envelope.get('result', '{}')).get('list') == [{'vod_id': 'ok', 'vod_name': 'Alive'}], envelope
+            envelope = call(job / 'starts' / 'index.js', '/spider/starts/3')
+            assert 'error' not in envelope, envelope
+            started = {way['vod_id']: way['vod_name'] for way in json.loads(envelope['result'])['list']}
+            assert started == dict.fromkeys(('spawn', 'exec', 'execFile', 'fork', 'named',
+                                              'spawnSync', 'execSync', 'execFileSync', 'namedSync'), 'ENOSYS'), started
             for count in ('1', '2'):
                 envelope = call(job / 'noisy' / 'index.js', '/spider/noisy/3')
                 assert 'error' not in envelope, envelope
@@ -182,6 +287,15 @@ exports.start = async () => {
                 time.sleep(.3)
             assert process.poll() is None, (job / 'host.log').read_text()
             assert f"CATPAW_WORKER_EXIT {job / 'noisy' / 'index.js'}" not in (job / 'host.log').read_text(), (job / 'host.log').read_text()
+            # Settings that couldn't be had fail the bundle's calls, and its next call starts it again with those the app
+            # has by then, instead of failing until the app quits.
+            def settings(path):
+                return send(dict(bundle=str(job / 'settings' / 'index.js'), api='http://127.0.0.1:1/index.js', settings=path,
+                                 profile=str(job / 'profile'), params={'catPawOpen': '/spider/site/3', 'wd': 'test'}))
+            envelope = settings('')
+            assert "reading 'list'" in envelope.get('error', ''), envelope
+            envelope = settings(str(job / 'given.config.js'))
+            assert json.loads(envelope.get('result', '{}')).get('list') == [{'vod_id': 'a', 'vod_name': 'Given'}], envelope
             # A media proxy address the drive refused restarts the bundle behind it, once it has run long enough: its next call
             # starts it afresh, without what it kept. A younger bundle, or an address of no bundle, is left alone.
             def links():
@@ -220,9 +334,23 @@ exports.start = async () => {
             assert stream.read() == b'x' * 20
             assert slow('slow1') == port, 'the streaming bundle was ended'
             assert process.poll() is None, (job / 'host.log').read_text()
+            # Leaving the screen (BackgroundMemory) ends every idle bundle at once; one streaming through its media proxy
+            # stays, and an ended bundle starts again on its next call.
+            slow('slow2')
+            stream = urllib.request.urlopen(f'http://127.0.0.1:{port}/stream', timeout=30)
+            time.sleep(.1)
+            assert send({'trim': True}) == {'result': 1}
+            assert stream.read() == b'x' * 20
+            assert slow('slow1') == port, 'the streaming bundle was ended'
+            assert send({'trim': True}) == {'result': 1}
+            assert send({'trim': True}) == {'result': 0}
+            slow('slow2')
+            assert process.poll() is None, (job / 'host.log').read_text()
         finally:
             process.terminate()
             process.wait(timeout=5)
 print('Embedded Node host checks passed: HTTP and HTTPS source requests reuse upstream connections; '
-      'a bundle that runs out of memory ends alone and starts again; logging never ends a bundle; '
-      'a refused media proxy restarts the bundle behind it; two workers run at a time, never ending a busy one.')
+      'a bundle that runs out of memory ends alone and starts again; logging never ends a bundle or the host; '
+      'a bundle on iPhone or Apple TV gets an error for a process it tries to start; '
+      'a refused media proxy restarts the bundle behind it; two workers run at a time, never ending a busy one; '
+      'leaving the screen ends the idle bundles.')

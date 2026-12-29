@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// Taps on the picture: one waits `interval` for a second before showing or hiding the controls, so a double tap
@@ -85,20 +86,47 @@ public enum SkipInterval {
     /// A stored value that isn't one of the choices skips the standard 10 seconds.
     public static func seconds(_ stored: Double) -> Double { choices.contains(stored) ? stored : standard }
 
+    /// The interval Settings › Playback holds now, for the places with no stored setting of their own:
+    /// the remote commands and the Mac's arrow key skipped a fixed 10 seconds whatever was set.
+    public static func current(defaults: UserDefaults = .standard) -> Double {
+        seconds(defaults.double(forKey: key))
+    }
+
     public static func symbol(forward: Bool, seconds: Double) -> String {
         (forward ? "goforward." : "gobackward.") + String(Int(Self.seconds(seconds)))
     }
 }
 
 /// How the picture meets the screen: fitted, cropped to fill, or stretched to the screen.
-public enum VideoFill: String, CaseIterable, Sendable {
+public enum VideoFill: String, CaseIterable, Codable, Sendable {
     case fit, fill, stretch
     public static let key = "player.videoFill"
 }
 
+/// The filled picture moved up or down a little (#5120): Fill crops the top and the bottom alike, and a source with
+/// subtitles burned into its foot loses them. Moved up, the foot shows and more of the top is cropped. A share of the
+/// player's height, chosen in the player panel; centred unless chosen.
+public enum PictureShift {
+    public static let key = "player.pictureShift"
+    public static let choices: [Double] = [-0.1, -0.05, 0, 0.05, 0.1]
+    public static func clamped(_ value: Double) -> Double {
+        choices.min { abs($0 - value) < abs($1 - value) } ?? 0
+    }
+
+    /// Fill with the picture moved, never past its own edge. Nil when nothing moves: centred, the picture's size not
+    /// known yet, or no more picture above and below than the player shows.
+    public static func zoom(_ value: Double, picture: CGSize, in area: CGSize) -> PictureZoom? {
+        let share = clamped(value)
+        guard share != 0, picture.width > 0, picture.height > 0, area.width > 0, area.height > 0 else { return nil }
+        let zoom = PictureZoom(scale: PictureZoom.fillScale(picture: picture, in: area), offset: CGSize(width: 0, height: area.height * share))
+            .clamped(picture: picture, in: area)
+        return abs(zoom.offset.height) < 0.5 ? nil : zoom
+    }
+}
+
 /// The shape of the picture before it is sized to the screen.
-public enum PictureAspect: String, CaseIterable, Sendable {
-    case original, widescreen, standard
+public enum PictureAspect: String, CaseIterable, Codable, Sendable {
+    case original, widescreen, standard, fiveFour, sixteenTen, eighteenNine
     public static let key = "player.pictureAspect"
 
     public var ratio: CGFloat? {
@@ -106,6 +134,9 @@ public enum PictureAspect: String, CaseIterable, Sendable {
         case .original: nil
         case .widescreen: 16.0 / 9.0
         case .standard: 4.0 / 3.0
+        case .fiveFour: 5.0 / 4.0
+        case .sixteenTen: 16.0 / 10.0
+        case .eighteenNine: 18.0 / 9.0
         }
     }
 }
@@ -129,11 +160,13 @@ public enum PictureDoubleTap: String, CaseIterable, Sendable {
         stored.flatMap(PictureDoubleTap.init(rawValue:)) ?? standard(defaults)
     }
 
-    /// What two taps do here. A choice that can't apply does nothing rather than pause (#3880): Full Screen on a
-    /// player that is only ever full screen, and Seek on live TV, which has no timeline to skip on. Those used to play
-    /// or pause, so on a live channel every choice but Off paused, and changing it seemed to do nothing.
-    public func effective(canToggleFullScreen: Bool, canSeek: Bool = true) -> PictureDoubleTap {
-        switch self {
+    /// What two taps do here. A choice that can't apply does nothing rather than pause (#3880): Full Screen where
+    /// the picture can neither leave a page nor turn, and Seek on live TV, which has no timeline to skip on. Those
+    /// used to play or pause, so on a live channel every choice but Off paused, and changing it seemed to do nothing.
+    public func effective(canToggleFullScreen: Bool, canSeek: Bool = true, playingElsewhere: Bool = false) -> PictureDoubleTap {
+        // A cast leaves the local player paused. Only changing the view still applies here (#6139).
+        if playingElsewhere && self != .fullScreen { return .off }
+        return switch self {
         case .fullScreen where !canToggleFullScreen, .seek where !canSeek: .off
         default: self
         }
@@ -143,6 +176,18 @@ public enum PictureDoubleTap: String, CaseIterable, Sendable {
 /// The full-screen player's buttons that can be hidden (#3358), and a Save Frame button across from the lock
 /// (#2182), which is hidden until turned on: it puts the frame to Photos in one tap, as the options menu's Save
 /// Frame does.
+/// The thin progress line along the bottom of the picture while the controls are hidden (#8240, #7799, #8948), on
+/// iPhone and iPad. Off unless turned on.
+public enum MiniProgress {
+    public static let key = "player.miniProgress"
+}
+
+/// The time played and the time left at the two ends of the seek bar instead of in a row above it (#8273), with the
+/// new player controls on iPhone and iPad. Off unless turned on.
+public enum TimeBesideBar {
+    public static let key = "player.timeBesideBar"
+}
+
 public enum PlayerButtons {
     public static let airPlayKey = "player.button.airPlay"
     public static let pictureSizeKey = "player.button.pictureSize"
@@ -153,8 +198,24 @@ public enum PlayerButtons {
     public static let subtitlesKey = "player.button.subtitles"
     public static let rotateKey = "player.button.rotate"
     public static let saveFrameKey = "player.button.saveFrame"
-    /// The heart on a live channel's picture, which keeps the channel (#6587). On unless turned off (#6916).
+    /// The heart on a live channel's picture, which keeps the channel (#6587). Off unless turned on (12-18): Picture
+    /// Size, Picture Aspect Ratio and this are pinned buttons now, which the player panel has as tiles anyway.
     public static let favoriteKey = "player.button.favorite"
+    /// A direct entry to setting intro/outro times for eligible videos (#8933, #8719). Off unless turned on, as
+    /// the other pinned buttons are: the options have it anyway.
+    public static let skipKey = "player.button.skip"
+    /// Change Source in one tap (#5262), for a video that stalls. Off unless turned on, as the others are.
+    public static let sourceKey = "player.button.source"
+    /// The Audio page in one tap while a video has several tracks (#8974). Off unless turned on, as the others are.
+    public static let audioKey = "player.button.audio"
+    /// Speed and Episodes, beside the seek bar on iPhone and iPad (#5025). On unless turned off: hidden, holding the
+    /// picture still plays faster.
+    public static let speedKey = "player.button.speed"
+    public static let episodesKey = "player.button.episodes"
+
+    public static func offersSkipSettings(enabled: Bool, canSkip: Bool, isLive: Bool) -> Bool {
+        enabled && canSkip && !isLive
+    }
 }
 
 /// Leaving the app with a video playing keeps its sound playing instead of starting Picture in Picture (#2968), as a
@@ -179,6 +240,9 @@ public enum LockButtonSide: String, CaseIterable, Sendable {
 /// video plays doesn't start it.
 public enum PictureInPicturePreference {
     public static let key = "player.pictureInPicture"
+    /// Return to Full Screen (#5028), off unless chosen: a video that was full screen when its window opened comes back
+    /// to full screen, not to its page.
+    public static let returnsFullScreenKey = "player.pictureInPictureReturnsFullScreen"
 
     public static func isOn(_ defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
@@ -200,21 +264,65 @@ public enum PlayerControlsVisibility {
     }
 }
 
-/// How long the player's controls stay up after the last interaction, before hiding on their own (#3108).
+/// How long the player's controls stay up after the last interaction, before hiding on their own (#3108, #6873).
 /// Unset (0) keeps each place's current delay: 3 s on iPhone, 3.5 s elsewhere in the player, 2.5 s on desktop.
+/// The choices step by 0.5 s up to 3 s and by 1 s after that: 1.5 s and 4 s were asked for, 3.5 s removed (#6873).
 public enum PlayerControlsHideDelay {
     public static let key = "player.controlsHideDelay"
-    public static let choices: [Double] = [1, 2, 2.5, 3, 3.5, 5]
+    public static let choices: [Double] = [1, 1.5, 2, 2.5, 3, 4, 5]
 
+    /// The delay as it plays now, or the place's own delay when nothing was saved. A 3.5 s value saved before the
+    /// choice was removed reads as 3 s, the nearest remaining choice (#6873).
     public static func value(fallback: Double, _ defaults: UserDefaults = .standard) -> Double {
         let saved = defaults.double(forKey: key)
-        return saved > 0 ? saved : fallback
+        return saved > 0 ? normalized(saved) : fallback
+    }
+
+    /// A saved value moved onto today's choices: the removed 3.5 s choice becomes 3 s; every other value is kept
+    /// as it is (0 stays 0, meaning the place's own delay). A picker without the saved value's tag would show no
+    /// selection, so the settings pickers read and write through this.
+    public static func normalized(_ saved: Double) -> Double {
+        saved == 3.5 ? 3 : saved
+    }
+
+    /// Rewrites a 3.5 s value saved before the choice was removed to 3 s, once, when Settings opens (#6873).
+    public static func migrate(_ defaults: UserDefaults = .standard) {
+        guard defaults.double(forKey: key) == 3.5 else { return }
+        defaults.set(3.0, forKey: key)
     }
 }
 
 /// The video's tags over the seek bar in full screen (HW, H265, 4K…): shown unless turned off (#1534).
 public enum PlaybackTags {
     public static let key = "player.showsTags"
+    /// The tags stay in the corner while the controls are hidden, as the time and battery can (#6850). Off by default.
+    public static let alwaysKey = "player.tagsAlways"
+    /// The always-shown tags sit in the bottom-left corner instead of the bottom-right (#5991), for pictures
+    /// whose own marks sit bottom-right. Off by default: the corner they have always had.
+    public static let bottomLeftKey = "player.tagsBottomLeft"
+    /// Which corner the always-shown tags sit in (#10248): any of the four, under the title at the top
+    /// included. The bottom-left switch above is read until a corner is chosen, so nobody's tags move.
+    public static let cornerKey = "player.tagsCorner"
+
+    public enum Corner: String, CaseIterable, Sendable {
+        case topLeft, topRight, bottomLeft, bottomRight
+        public var isTop: Bool { self == .topLeft || self == .topRight }
+        public var isLeft: Bool { self == .topLeft || self == .bottomLeft }
+        public var title: String {
+            switch self {
+            case .topLeft: L10n.text("Top Left")
+            case .topRight: L10n.text("Top Right")
+            case .bottomLeft: L10n.text("Bottom Left")
+            case .bottomRight: L10n.text("Bottom Right")
+            }
+        }
+    }
+
+    /// The chosen corner: the corner choice when one is saved, else the old bottom-left switch.
+    public static func corner(_ defaults: UserDefaults = .standard) -> Corner {
+        if let saved = defaults.string(forKey: cornerKey), let corner = Corner(rawValue: saved) { return corner }
+        return defaults.bool(forKey: bottomLeftKey) ? .bottomLeft : .bottomRight
+    }
 }
 
 /// The battery in the player's status as a number instead of the gauge (#1743). iOS tells apps the level in steps of
@@ -229,19 +337,27 @@ public enum BatteryPercentage {
     }
 }
 
-/// Sliding sideways across the picture moves through the video (Bilibili, Tencent Video): the picture's width is up
-/// to three minutes, or the whole video when it is shorter.
+/// Sliding sideways across the picture moves through the video (Bilibili, Tencent Video): the picture's width is
+/// the selected span, or the whole video when it is shorter.
 public enum PictureSeek {
+    public static let spanKey = "player.slideSeekSpan"
     public static let span = 180.0
+    public static let spanChoices: [Double] = [60, 180, 300, 600]
+
+    /// An absent or unsupported saved choice reads as the original three-minute span.
+    public static func normalizedSpan(_ stored: Double) -> Double {
+        spanChoices.contains(stored) ? stored : span
+    }
 
     /// How fast the finger moves, in points per second, before the span starts stretching.
     public static let spanVelocity = 600.0
 
-    /// A slow slide keeps the three-minute span for fine control; a fast flick stretches it, so one swipe can
+    /// A slow slide keeps the selected span for fine control; a fast flick stretches it, so one swipe can
     /// cross more of a long video (#2580).
-    public static func span(for velocity: Double) -> Double {
-        guard velocity.isFinite else { return span }
-        return span * max(1, abs(velocity) / spanVelocity)
+    public static func span(for velocity: Double, base: Double = span) -> Double {
+        let chosen = normalizedSpan(base)
+        guard velocity.isFinite else { return chosen }
+        return chosen * max(1, abs(velocity) / spanVelocity)
     }
 
     public static func target(from start: Double, moved x: Double, width: Double, duration: Double, span: Double = span) -> Double {
@@ -253,6 +369,32 @@ public enum PictureSeek {
     public static func secondsPerPoint(width: Double, duration: Double, span: Double = span) -> Double {
         guard width > 0, duration > 0, duration.isFinite else { return 0 }
         return min(duration, span) / width
+    }
+}
+
+/// What sliding up or down the picture does: the brightness and the volume (`PictureLevel`), or, as short-video apps
+/// have it, the next and the previous episode (#7095, #8722). A video with neither keeps the brightness and the volume.
+public enum PictureSlide: String, CaseIterable, Sendable {
+    case levels, episodes, rightEpisodes, off
+    public static let episodesKey = "player.slidesEpisodes"
+    public static let rightEpisodesKey = "player.slideRightEpisodes"
+
+    public init(levels: Bool, episodes: Bool, rightEpisodes: Bool = false) {
+        self = episodes ? .episodes : rightEpisodes ? .rightEpisodes : levels ? .levels : .off
+    }
+    /// What the settings hold for this choice. `rightEpisodes` keeps the left side's brightness and
+    /// gives the right side to episodes instead of volume (#9109, short dramas).
+    public var setsLevels: Bool { self != .off }
+    public var switchesEpisodes: Bool { self == .episodes }
+    public var switchesRightEpisodes: Bool { self == .rightEpisodes }
+
+    /// The episode a slide `y` points down (negative: up) goes to if it ends now, at `velocity` points per second: up is
+    /// the next one (false), down the one before (true). Nil when it is too short, or on its way back.
+    public static func goesBack(moved y: Double, velocity: Double, height: Double) -> Bool? {
+        guard y.isFinite, velocity.isFinite, height > 0, y != 0 else { return nil }
+        let onward = y < 0 ? -velocity : velocity
+        guard onward > -200, abs(y) >= max(60, height * 0.15) || (abs(y) >= 24 && onward >= 600) else { return nil }
+        return y > 0
     }
 }
 

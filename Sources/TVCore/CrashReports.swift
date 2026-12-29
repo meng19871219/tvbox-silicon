@@ -1,11 +1,14 @@
+import CrashSignal
 import Foundation
 #if canImport(MetricKit) && !os(tvOS)
 import MetricKit
 #endif
 
 /// Crashes and hangs on iPhone, iPad and Mac, from MetricKit, which hands them over on a later launch; on iPhone and
-/// iPad also how often the system ended the app, on screen and in the background (`exits`).
-/// (tvOS has no MetricKit; ErrorReports notices an exit while on screen there instead.) Each becomes one
+/// iPad also how often the system ended the app, on screen and in the background (`exits`), and the processor time it
+/// used (`usage`).
+/// (tvOS has no MetricKit: `CrashSignal` keeps where a crash was there, and ErrorReports notices an exit while on screen,
+/// which is all a stack overflow leaves.) Each becomes one
 /// error for ErrorReports: what happened, then the crashed thread's frames as binary+offset, which
 /// `atos` turns into code lines with that release's dSYM (build/release-*/<version>/dSYMs).
 /// An uncaught Objective-C exception reaches MetricKit only as the run loop rethrowing it, with no reason,
@@ -22,7 +25,17 @@ public final class CrashReports: NSObject, @unchecked Sendable {
         if let message = try? String(contentsOf: Self.exceptionFile, encoding: .utf8) {
             try? FileManager.default.removeItem(at: Self.exceptionFile)
             Diagnostics.shared.record(.error, "crash", message)
+            // The abort that followed says nothing more.
+            try? FileManager.default.removeItem(at: Self.signalFile)
         }
+        #if os(tvOS)
+        if let text = try? String(contentsOf: Self.signalFile, encoding: .utf8) {
+            try? FileManager.default.removeItem(at: Self.signalFile)
+            if let message = Self.signalled(text) { Diagnostics.shared.record(.error, "crash", message) }
+        }
+        try? FileManager.default.createDirectory(at: Diagnostics.shared.directory, withIntermediateDirectories: true)
+        crash_signal_install(Self.signalFile.path, Self.ownOrigin)
+        #endif
         reportJavaRuntimeErrors()
         Self.exceptionPath = Self.exceptionFile.path
         Self.previousHandler = NSGetUncaughtExceptionHandler()
@@ -39,6 +52,8 @@ public final class CrashReports: NSObject, @unchecked Sendable {
     }
 
     private static var exceptionFile: URL { Diagnostics.shared.directory.appendingPathComponent("uncaught-exception.txt") }
+    private static var signalFile: URL { Diagnostics.shared.directory.appendingPathComponent("crash-signal.txt") }
+    private static var ownOrigin: String { "app=\(ErrorReports.bundleValue("CFBundleShortVersionString")) (\(ErrorReports.bundleValue("CFBundleVersion")))" }
     // Set once in start(), before the handler that reads them.
     nonisolated(unsafe) private static var exceptionPath: String?
     nonisolated(unsafe) private static var previousHandler: (@convention(c) (NSException) -> Void)?
@@ -49,7 +64,7 @@ public final class CrashReports: NSObject, @unchecked Sendable {
         let message = uncaught(name: exception.name.rawValue, reason: exception.reason,
                                frames: frames(exception.callStackReturnAddresses.map(\.uintValue)),
                                executable: Bundle.main.infoDictionary?["CFBundleExecutable"] as? String ?? "",
-                               origin: "app=\(ErrorReports.bundleValue("CFBundleShortVersionString")) (\(ErrorReports.bundleValue("CFBundleVersion")))")
+                               origin: ownOrigin)
         let file = URL(fileURLWithPath: exceptionPath)
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? Data(message.utf8).write(to: file, options: .atomic)
@@ -60,6 +75,17 @@ public final class CrashReports: NSObject, @unchecked Sendable {
         var lines = ["crash uncaught \(name) in \(place(frames, executable: executable))"]
         if let reason { lines.append("reason: " + String(reason.prefix(reasonLimit))) }
         lines.append(origin)
+        lines.append(contentsOf: kept(frames, executable: executable, room: room(after: lines)))
+        return lines.joined(separator: "\n")
+    }
+
+    /// What `CrashSignal` kept of a crash, in the shape of a MetricKit crash; nil for a file cut off before the signal.
+    static func signalled(_ text: String, executable: String = Bundle.main.infoDictionary?["CFBundleExecutable"] as? String ?? "") -> String? {
+        let all = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard all.count >= 4, all[1].hasPrefix("signal 0x"), let number = Int(all[1].dropFirst(9), radix: 16),
+              all[2].hasPrefix("address "), all[3].hasPrefix("thread ") else { return nil }
+        let frames = all.dropFirst(4).filter { $0.contains("+0x") }
+        var lines = ["crash \(signal(number)) in \(place(frames, executable: executable))", "\(all[2]) \(all[3])", all[0]]
         lines.append(contentsOf: kept(frames, executable: executable, room: room(after: lines)))
         return lines.joined(separator: "\n")
     }
@@ -150,6 +176,32 @@ public final class CrashReports: NSObject, @unchecked Sendable {
         }
         return origins.compactMap { summed[$0] }.flatMap {
             exits($0.onScreen, origin: $0.origin) + exits($0.background, origin: $0.origin, background: true)
+        }
+    }
+
+    /// One MetricKit metric payload's processor time and time of use (a day, usually), in seconds.
+    struct Usage {
+        var origin: String
+        var cpu: Double
+        var gpu: Double
+        var screen: Double
+        /// Playing sound in the background: music, podcasts, read aloud.
+        var audio: Double
+    }
+
+    /// How much processor time the app took for how long it was used, so builds can be compared for battery on people's
+    /// own devices (`Scripts/error-reports.py --battery`). Not an error; it travels with them, as the exit counts do.
+    /// Days of one build are summed. Under ten minutes of use says nothing, as opening the app outweighs the rest.
+    static func usage(_ days: [Usage]) -> [String] {
+        var origins: [String] = []
+        var summed: [String: Usage] = [:]
+        for day in days {
+            guard var total = summed[day.origin] else { origins.append(day.origin); summed[day.origin] = day; continue }
+            total.cpu += day.cpu; total.gpu += day.gpu; total.screen += day.screen; total.audio += day.audio
+            summed[day.origin] = total
+        }
+        return origins.compactMap { summed[$0] }.filter { $0.cpu > 0 && $0.screen + $0.audio >= 600 }.map {
+            "Processor time (MetricKit)\ncpu=\(Int($0.cpu)) gpu=\(Int($0.gpu)) screen=\(Int($0.screen)) audio=\(Int($0.audio)) \($0.origin)"
         }
     }
 
@@ -397,7 +449,10 @@ extension CrashReports: MXMetricManagerSubscriber {
             guard let exits = payload.applicationExitMetrics else { return nil }
             let screen = exits.foregroundExitData, back = exits.backgroundExitData
             return ExitCounts(
-                origin: "app=\(payload.latestApplicationVersion) (\(payload.metaData?.applicationBuildVersion ?? "-"))",
+                // The day's latest build: after an update that day, the exits may be the older build's (the crash of 101
+                // on iOS 18 was counted under 102 to 104).
+                origin: "app=\(payload.latestApplicationVersion) (\(payload.metaData?.applicationBuildVersion ?? "-"))"
+                    + (payload.includesMultipleApplicationVersions ? " updated that day" : ""),
                 onScreen: [
                     ("memory limit", screen.cumulativeMemoryResourceLimitExitCount), ("abnormal exit", screen.cumulativeAbnormalExitCount),
                     ("watchdog", screen.cumulativeAppWatchdogExitCount), ("bad access", screen.cumulativeBadAccessExitCount),
@@ -412,7 +467,15 @@ extension CrashReports: MXMetricManagerSubscriber {
                     ("suspended with locked file", back.cumulativeSuspendedWithLockedFileExitCount),
                     ("background task timeout", back.cumulativeBackgroundTaskAssertionTimeoutExitCount)])
         }
-        for message in Self.exits(days) {
+        // A day with an update in it can't be told apart by build.
+        let usage = payloads.filter { !$0.includesMultipleApplicationVersions }.compactMap { payload -> Usage? in
+            guard let cpu = payload.cpuMetrics, let time = payload.applicationTimeMetrics else { return nil }
+            func seconds(_ duration: Measurement<UnitDuration>?) -> Double { duration?.converted(to: .seconds).value ?? 0 }
+            return Usage(origin: "app=\(payload.latestApplicationVersion) (\(payload.metaData?.applicationBuildVersion ?? "-"))",
+                         cpu: seconds(cpu.cumulativeCPUTime), gpu: seconds(payload.gpuMetrics?.cumulativeGPUTime),
+                         screen: seconds(time.cumulativeForegroundTime), audio: seconds(time.cumulativeBackgroundAudioTime))
+        }
+        for message in Self.exits(days) + Self.usage(usage) {
             Diagnostics.shared.record(.error, "app", message)
         }
     }

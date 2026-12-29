@@ -409,7 +409,10 @@ func lxParallelCatalogSpendsOneRequestAndRequiresVerifiedLossless(codec: MusicCo
     // Obfuscated sources keep only the header readable.
     let obfuscated = "\u{FEFF}/*!\n * @name 独家音源\n * @version 5\n */\nglobalThis['SERVER_SCRIPT_CONFIG'] = {};(function(_0x1){})()"
     #expect(LXSourceLibrary.script(in: Data(obfuscated.utf8)) != nil)
-    for other in ["{\"sites\": []}", "/*\n * @name Radio\n */\nasync function getSongInfo() {}", "/* no name */ const a = 1", "var rule = {}"] {
+    // Mentioning `getSongInfo` in an endpoint is not defining it: some catalogs serve `getSongInfo.php`.
+    let endpoint = "/*\n * @name Endpoint\n */\nconst api = 'https://m.kugou.com/app/i/getSongInfo.php'"
+    #expect(LXSourceLibrary.script(in: Data(endpoint.utf8)) == endpoint)
+    for other in ["{\"sites\": []}", "/*\n * @name Radio\n */\nasync function getSongInfo() {}", "/*\n * @name Radio\n */\ngetSongInfo = async () => {}", "/* no name */ const a = 1", "var rule = {}"] {
         #expect(LXSourceLibrary.script(in: Data(other.utf8)) == nil)
     }
     let folder = FileManager.default.temporaryDirectory.appending(path: "lx-\(UUID().uuidString)")
@@ -493,6 +496,43 @@ private struct ScriptTransport: MusicTransport {
     let updated = try await library.update(first.id, runtime: runtime, transport: ScriptTransport(script: newer))
     #expect(updated.changed && updated.source.id == first.id && updated.source.info.version == "v1.3.0")
     #expect(library.sources.map(\.id) == [first.id] && library.sources.first?.enabled == false)
+    await #expect(throws: TVError.self) {
+        try await library.update(first.id, runtime: runtime, transport: ScriptTransport(script: "throw Error('bad')"))
+    }
+    #expect(try await library.script(for: updated.source) == newer)
+    #expect(library.sources.first == updated.source)
     let file = try await library.add(script: fakeSource + "\n// file\n", origin: nil, runtime: runtime)
     await #expect(throws: TVError.self) { try await library.update(file.id, runtime: runtime, transport: ScriptTransport(script: newer)) }
+}
+
+/// Settings whose write waits for another thread to read the library, as a write off the main thread waits for SwiftUI.
+private final class WaitingDefaults: UserDefaults, @unchecked Sendable {
+    var read: (@Sendable () -> Void)?
+    private(set) var waitedInVain = false
+    override func set(_ value: Any?, forKey defaultName: String) {
+        if let read {
+            let done = DispatchSemaphore(value: 0)
+            Thread.detachNewThread { read(); done.signal() }
+            if done.wait(timeout: .now() + 2) == .timedOut { waitedInVain = true }
+        }
+        super.set(value, forKey: defaultName)
+    }
+}
+
+/// The list is saved without its lock held: the main thread read it for iCloud while a background change was being
+/// written, each waited for the other, and iOS ended the app (6ef31df9719e).
+@Test func savingMusicListsNeverHoldsTheirLock() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lx-test-" + UUID().uuidString)
+    let suite = "lx-test-" + UUID().uuidString
+    let defaults = try #require(WaitingDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let library = LXSourceLibrary(folder: folder, defaults: defaults)
+    defaults.read = { _ = library.sources }
+    library.update { $0.append(LXSource(id: "a", info: LXSourceInfo(script: fakeSource), sources: [:], origin: nil)) }
+    #expect(!defaults.waitedInVain)
+    let extensions = MusicExtensionLibrary(folder: folder, defaults: defaults)
+    defaults.read = { _ = extensions.extensions }
+    extensions.update { _ in }
+    #expect(!defaults.waitedInVain)
+    #expect(LXSourceLibrary(folder: folder, defaults: defaults).sources.map(\.id) == ["a"])
 }

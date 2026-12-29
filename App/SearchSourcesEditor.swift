@@ -12,6 +12,10 @@ struct SearchSourcesEditor: View {
     /// A lone group starts open, as there is nothing below it to reach.
     @State private var expanded = Set<String>()
     @State private var query = ""
+    /// Naming a new saved group, or renaming one (#3404, #6983).
+    @State private var namingGroup = false
+    @State private var groupName = ""
+    @State private var renamingGroup: SearchSources.SavedGroup?
     #if os(tvOS)
     /// A Simultaneous Searches page shown in the sources' place, or nil for the sources.
     @State private var widthPage: SearchWidthTVPage?
@@ -27,19 +31,26 @@ struct SearchSourcesEditor: View {
     private var scope: SearchSources { store.searchSources }
     private var origin: URL? { store.subscription?.origin }
 
-    /// The sources a search can ask: shown (a hidden source is never searched) and searchable, once each.
+    /// The sources a search can ask, by group: shown (a hidden source is never searched) and searchable. Each group lists
+    /// all of its own: a source in one of the viewer's groups is in its subscription's too, and both can be ticked from
+    /// (owner, 12-20: taking it only once left subscriptions short or missing). `unique` counts each source once.
     private var groups: [SourceGroup] {
-        var seen = Set<Site.ID>()
-        return store.sourceGroups(includeHidden: false).compactMap { group in
-            // Pinned sources live only in the pinned group: `SourceGroups.make` keeps them out of their
-            // subscription's group, so skipping it here hid them from this editor — and a switch of the
-            // rule rebuilt the list from these groups alone, silently dropping them from search (#4594).
+        store.sourceGroups(includeHidden: false).compactMap { group in
+            // The pinned group stays: pinned built-in sources are only there. Skipping it hid them from this editor — and a
+            // switch of the rule rebuilt the list from these groups alone, silently dropping them from search (#4594).
             // Hidden sources are never searched, so their group stays out.
             guard group.kind != .hidden else { return nil }
             var group = group
+            var seen = Set<Site.ID>()
             group.sites = group.sites.filter { $0.searchable && seen.insert($0.id).inserted }
             return group.sites.isEmpty ? nil : group
         }
+    }
+
+    /// Every source of `groups` once, for the totals, Select All and the rule.
+    private func unique(_ groups: [SourceGroup]) -> [Site] {
+        var seen = Set<Site.ID>()
+        return groups.flatMap(\.sites).filter { seen.insert($0.id).inserted }
     }
 
     private func included(_ site: Site) -> Bool { origin.map { scope.includes(site, origin: $0) } ?? true }
@@ -49,7 +60,16 @@ struct SearchSourcesEditor: View {
     }
     private func setMode(_ mode: SearchSources.Mode, _ groups: [SourceGroup]) {
         guard let origin else { return }
-        scope.setMode(mode, sites: groups.flatMap(\.sites), origin: origin)
+        scope.setMode(mode, sites: unique(groups), origin: origin)
+    }
+    /// The viewer's own drives and media servers, for searching just them (#6859).
+    private func driveSites(_ groups: [SourceGroup]) -> [Site] {
+        // By the source, not the group: one kept in a group of the viewer's own is still a drive.
+        unique(groups).filter(\.isCloudFiles)
+    }
+    private func onlyDrives(_ groups: [SourceGroup]) {
+        guard let origin else { return }
+        scope.only(driveSites(groups), origin: origin)
     }
 
     private func title(_ mode: SearchSources.Mode) -> String {
@@ -80,9 +100,9 @@ struct SearchSourcesEditor: View {
             case .choices(let lane): SearchWidthTVChoices(lane: lane) { widthPage = .lanes }
             }
         }
-        .padding(.leading, 64)
-        .padding(.trailing, 24)
-        .frame(width: 1240, height: 800)
+        // The whole screen: a 1240 × 800 card in the middle of it left a third of the TV empty and the rows small (owner, 12-22).
+        .padding(.horizontal, Layout.gutter)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .screenBackdrop()
         .onExitCommand {
             switch widthPage {
@@ -102,13 +122,15 @@ struct SearchSourcesEditor: View {
         #endif
     }
 
+    /// The page's name, its note and how many sources it asks across the top; the rule and Simultaneous Searches under it;
+    /// then each group, its sources two to a line.
     private var tvSources: some View {
         let groups = groups
-        let all = groups.flatMap(\.sites)
-        return SearchTVColumns {
-            tvSummary(on: all.count(where: included), total: all.count)
-        } rows: {
-            VStack(alignment: .leading, spacing: 4) {
+        let all = unique(groups)
+        return ScrollView {
+          VStack(alignment: .leading, spacing: 48) {
+            tvSummary(on: all.count(where: included), total: all.count, groups: groups)
+            TVSettingsColumns {
                 ForEach(SearchSources.Mode.allCases, id: \.self) { mode in
                     Button { setMode(mode, groups) } label: {
                         TVSettingsRowLabel(title: title(mode), detail: note(mode)) {
@@ -119,34 +141,53 @@ struct SearchSourcesEditor: View {
                     .focused($tvFocus, equals: .rule(mode))
                     .accessibilityAddTraits(scope.mode == mode ? [.isSelected] : [])
                 }
+                // How the search asks them, a step away rather than under every source (#6285).
+                SearchWidthTVEntry { lastLane = nil; widthPage = .lanes }
+                    .focused($tvFocus, equals: .widths)
             }
             ForEach(groups) { group in tvGroup(group) }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .glassRowInsets()
+          .padding(.top, 20).padding(.bottom, 60)
         }
+        .scrollClipDisabled()
+        .tvFocusSection()
         // The first rule, as before Simultaneous Searches joined the left column; its row again on the way back from it.
         .defaultFocus($tvFocus, returnsToWidths ? .widths : .rule(SearchSources.Mode.allCases[0]))
         .onAppear { if returnsToWidths { Task { @MainActor in tvFocus = .widths; returnsToWidths = false } } }
     }
 
-    private func tvSummary(on: Int, total: Int) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            SearchTVHeading(symbol: "checklist", title: L10n.text("Sources to Search"),
-                            note: L10n.text("Ticked sources are searched. Hidden sources are never searched."), titleLines: 1)
-            Text(L10n.text("Searching %@ of %@ sources", "\(on)", "\(total)"))
-                .font(.system(size: 26, weight: .semibold)).monospacedDigit()
-                .padding(.top, 14)
-            if scope.isLimited {
-                Button(L10n.text("Search Every Source")) { scope.reset() }
-                    .font(.system(size: 24, weight: .medium))
-                    .glassPill()
-                    .padding(.top, 6)
+    private func tvSummary(on: Int, total: Int, groups: [SourceGroup]) -> some View {
+        HStack(alignment: .center, spacing: 28) {
+            Image(systemName: "checklist").font(.system(size: 46, weight: .medium)).foregroundStyle(.secondary)
+                .frame(width: 104, height: 104)
+                .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.text("Sources to Search")).font(.system(size: 48, weight: .bold)).lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                Text(L10n.text("Ticked sources are searched. Hidden sources are never searched."))
+                    .font(.system(size: 25)).foregroundStyle(.secondary).lineLimit(2)
             }
-            // How the search asks them, a step away rather than under every source (#6285). The row's text lines up
-            // with the column; its glass reaches into the gutter.
-            SearchWidthTVEntry { lastLane = nil; widthPage = .lanes }
-                .focused($tvFocus, equals: .widths)
-                .padding(.leading, -28)
-                .padding(.top, 30)
+            Spacer(minLength: 40)
+            VStack(alignment: .trailing, spacing: 14) {
+                Text(L10n.text("Searching %@ of %@ sources", "\(on)", "\(total)"))
+                    .font(.system(size: 29, weight: .semibold)).monospacedDigit().lineLimit(1)
+                if !driveSites(groups).isEmpty {
+                    Button(L10n.text("Only My Drives")) { onlyDrives(groups) }
+                        .font(.system(size: 25, weight: .medium))
+                        .glassPill()
+                        .accessibilityIdentifier("search.sources.onlyDrives")
+                }
+                if scope.isLimited {
+                    Button(L10n.text("Search Every Source")) { scope.reset() }
+                        .font(.system(size: 25, weight: .medium))
+                        .glassPill()
+                }
+            }
+            .fixedSize()
         }
+        .padding(.horizontal, 28)
     }
 
     private func tvGroup(_ group: SourceGroup) -> some View {
@@ -165,7 +206,7 @@ struct SearchSourcesEditor: View {
             }
             .padding(.leading, 28)
             .padding(.bottom, 8)
-            ForEach(group.sites) { site in
+            TVSettingsColumns { ForEach(group.sites) { site in
                 let searched = included(site)
                 let label = SourceLabel(site.name)
                 Button { set([site], !searched) } label: {
@@ -181,13 +222,13 @@ struct SearchSourcesEditor: View {
                 .accessibilityValue(L10n.text(searched ? "On" : "Not Searched"))
                 .accessibilityAddTraits(searched ? [.isSelected] : [])
                 .accessibilityIdentifier("search.sources.row." + site.key)
-            }
+            } }
         }
     }
     #else
     private var pageBody: some View {
         let groups = groups
-        let all = groups.flatMap(\.sites)
+        let all = unique(groups)
         let onCount = all.count(where: included)
         let needle = query.trimmingCharacters(in: .whitespaces)
         // By name, pinyin or initials, as on the Sources page (#4801).
@@ -196,9 +237,11 @@ struct SearchSourcesEditor: View {
             header
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    savedGroupsCard
+                        .padding(.bottom, 22)
                     modeCard(groups)
                         .padding(.bottom, 22)
-                    summaryRow(all: all, on: onCount)
+                    summaryRow(all: all, on: onCount, groups: groups)
                         .padding(.bottom, 10)
                     filterField
                         .padding(.bottom, 14)
@@ -219,6 +262,24 @@ struct SearchSourcesEditor: View {
             .scrollDismissesKeyboard(.interactively)
         }
         .onAppear { if groups.count == 1 { expanded = Set(groups.map(\.id)) } }
+        .alert(L10n.text("New Search Group"), isPresented: $namingGroup) {
+            TextField(L10n.text("Group Name"), text: $groupName)
+            Button(L10n.text("Cancel"), role: .cancel) {}
+            Button(L10n.text("Save")) { scope.saveGroup(named: groupName) }
+        } message: {
+            Text(L10n.text("The sources ticked now are kept as this group. Tap the group later to search just them again."))
+        }
+        .alert(L10n.text("Rename"), isPresented: Binding(
+            get: { renamingGroup != nil },
+            set: { if !$0 { renamingGroup = nil } }
+        )) {
+            TextField(L10n.text("Group Name"), text: $groupName)
+            Button(L10n.text("Cancel"), role: .cancel) { renamingGroup = nil }
+            Button(L10n.text("Save")) {
+                if let group = renamingGroup { scope.renameGroup(group.id, to: groupName) }
+                renamingGroup = nil
+            }
+        }
         #if os(iOS)
         .background { Backdrop().ignoresSafeArea() }
         .presentationDragIndicator(.visible)
@@ -248,6 +309,94 @@ struct SearchSourcesEditor: View {
         .padding(.horizontal, 20)
         .padding(.top, 22)
         .padding(.bottom, 18)
+    }
+
+    /// Saved groups (#3404, #6983): a named set of ticks kept for one-tap switching — a 4K group, a
+    /// cloud-drive group — instead of re-ticking sources for each kind of search. Tapping one applies it;
+    /// the ticks below then show (and can still change) what it searches.
+    private var savedGroupsCard: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        return VStack(spacing: 0) {
+            ForEach(Array(scope.groups.enumerated()), id: \.element.id) { index, group in
+                if index > 0 { Divider().padding(.leading, 46) }
+                savedGroupRow(group)
+            }
+            if !scope.groups.isEmpty { Divider().padding(.leading, 46) }
+            Button {
+                groupName = ""
+                namingGroup = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "plus.circle")
+                        .font(.title3)
+                        .foregroundStyle(Brand.accent)
+                        .frame(width: 24)
+                    Text(L10n.text("Save Current Ticks as a Group"))
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("search.sources.groups.new")
+        }
+        .background(shape.fill(Color.primary.opacity(0.05)))
+        .overlay(shape.strokeBorder(Color.primary.opacity(0.07), lineWidth: 1))
+        .clipShape(shape)
+    }
+
+    private func savedGroupRow(_ group: SearchSources.SavedGroup) -> some View {
+        let current = scope.isCurrent(group)
+        return HStack(spacing: 10) {
+            Button { scope.apply(group) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: current ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(current ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(.tertiary))
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(group.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+                        Text(group.mode == .only
+                             ? L10n.text("%lld sources", group.keys.count)
+                             : L10n.text("All but %lld sources", group.keys.count))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(current ? [.isSelected, .isButton] : .isButton)
+            .accessibilityIdentifier("search.sources.groups." + SourceLists.accessibilityID(group.id))
+            Menu {
+                Button { scope.updateGroup(group.id) } label: {
+                    Label(L10n.text("Update to Current Ticks"), menuIcon: "arrow.clockwise")
+                }
+                Button {
+                    groupName = group.name
+                    renamingGroup = group
+                } label: {
+                    Label(L10n.text("Rename"), menuIcon: "pencil")
+                }
+                Button(role: .destructive) { scope.deleteGroup(group.id) } label: {
+                    Label(L10n.text("Delete"), menuIcon: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(.rect)
+            }
+            .menuStyle(.button).menuIndicator(.hidden)
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.text("Edit") + " " + group.name)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     /// The rule, as two rows of one card shaped like the subscription cards below: a round tick, its name, and what
@@ -292,7 +441,7 @@ struct SearchSourcesEditor: View {
     }
 
     /// How many sources a search asks, and the two ticks for all of them in a small menu beside it.
-    private func summaryRow(all: [Site], on: Int) -> some View {
+    private func summaryRow(all: [Site], on: Int, groups: [SourceGroup]) -> some View {
         HStack(spacing: 8) {
             Text(L10n.text("Searching %@ of %@ sources", "\(on)", "\(all.count)"))
                 .font(.subheadline.weight(.semibold)).monospacedDigit().lineLimit(1)
@@ -304,6 +453,10 @@ struct SearchSourcesEditor: View {
                 Button { set(all, false) } label: { Label(L10n.text("Deselect All"), menuIcon: "circle") }
                     .disabled(on == 0)
                     .accessibilityIdentifier("search.sources.none")
+                if !driveSites(groups).isEmpty {
+                    Button { onlyDrives(groups) } label: { Label(L10n.text("Only My Drives"), menuIcon: "internaldrive") }
+                        .accessibilityIdentifier("search.sources.onlyDrives")
+                }
             } label: {
                 HStack(spacing: 4) {
                     MenuIcon.image("checklist").font(.footnote.weight(.semibold))
@@ -351,7 +504,7 @@ struct SearchSourcesEditor: View {
                     .accessibilityLabel(L10n.text(group.title))
                     .accessibilityValue("\(on)/\(total)")
                     .accessibilityHint(L10n.text(state == .all ? "Deselect All" : "Select All"))
-                    .accessibilityIdentifier("search.sources.group." + group.id)
+                    .accessibilityIdentifier("search.sources.group." + SourceLists.accessibilityID(group.id))
                 Button {
                     withAnimation(.smooth(duration: 0.25)) {
                         if expanded.contains(group.id) { expanded.remove(group.id) } else { expanded.insert(group.id) }
@@ -379,7 +532,7 @@ struct SearchSourcesEditor: View {
                 .accessibilityLabel(L10n.text(group.title))
                 .accessibilityValue("\(on)/\(total)")
                 .accessibilityAddTraits(.isButton)
-                .accessibilityIdentifier("search.sources.expand." + group.id)
+                .accessibilityIdentifier("search.sources.expand." + SourceLists.accessibilityID(group.id))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)

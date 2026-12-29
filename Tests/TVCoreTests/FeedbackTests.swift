@@ -98,10 +98,11 @@ import Testing
 
     Feedback.markSeen(191, replies: 2, defaults: defaults)
     #expect(Feedback.sent(defaults: defaults).map(\.seen) == [0, 2])
-    // Kept to the newest few.
-    for number in 1...30 { Feedback.remember(try issue(number), message: "x", kind: .other, defaults: defaults) }
+    // Kept to the newest `sentLimit` (#7173: no longer only 20).
+    for number in 1...(Feedback.sentLimit + 10) { Feedback.remember(try issue(number), message: "x", kind: .other, defaults: defaults) }
     #expect(Feedback.sent(defaults: defaults).count == Feedback.sentLimit)
-    #expect(Feedback.sent(defaults: defaults).first?.number == 30)
+    #expect(Feedback.sent(defaults: defaults).first?.number == Feedback.sentLimit + 10)
+    #expect(Feedback.sent(defaults: defaults).last?.number == 11)
 }
 
 @Test func feedbackTitlesLikeTheServer() {
@@ -174,4 +175,17 @@ import Testing
     // A server from before: neither.
     #expect(statuses[7]?.resolution == nil)
     #expect(statuses[7]?.details == nil)
+}
+
+@Test func feedbackConversationInterleavesRepliesWithoutCountingSenderAsDeveloper() throws {
+    let body = """
+    {"issues":[{"number":9073,"state":"open","replies":[
+        {"date":"2026-12-17T12:00:00Z","text":"Please retest"},
+        {"date":"2026-12-17T14:00:00Z","text":"Thanks"}
+    ],"details":[{"date":"2026-12-17T13:00:00Z","text":"Fixed"}]}]}
+    """
+    let status = try #require(try Feedback.statuses(Data(body.utf8))[9073])
+    #expect(status.conversation.map(\.reply.text) == ["Please retest", "Fixed", "Thanks"])
+    #expect(status.conversation.map(\.fromSender) == [false, true, false])
+    #expect(status.replies.count == 2)
 }

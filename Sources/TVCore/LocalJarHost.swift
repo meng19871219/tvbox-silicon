@@ -51,11 +51,13 @@ public actor LocalJarHost {
             throw TVError.unsupported(L10n.text("The local JAR runtime is not installed."))
         }
         let pluginData: Data?
-        if script { pluginData = nil }
+        let pluginMD5: String?
+        if script { pluginData = nil; pluginMD5 = nil }
         else {
-            pluginData = try await PluginDownloads.shared.data(at: jarURL, http: http) { stage, received, expected in
+            let plugin = try await PluginDownloads.shared.plugin(at: jarURL, http: http) { stage, received, expected in
                 progress?.report(stage, received: received, expected: expected)
             }
+            pluginData = plugin.data; pluginMD5 = plugin.md5
             try Task.checkCancellation()
             progress?.report(.verifying)
         }
@@ -68,7 +70,7 @@ public actor LocalJarHost {
         let identity = catPawOpen != nil ? Data((jarURL.absoluteString + "\n" + (scriptOrigin?.absoluteString ?? "")).utf8)
             : Data((jarURL.absoluteString + "\n" + site.key + "\n" + site.api + "\n" + ((scriptOrigin ?? configurationOrigin)?.absoluteString ?? "")).utf8) + configuration
         let profileKey = PluginChecksum.sha256(identity)
-        let key = profileKey + (pluginData.map { "-" + PluginChecksum.sha256($0) } ?? "")
+        let key = profileKey + (pluginMD5.map { "-" + $0 } ?? "")
         // Evict only idle sources. An in-flight request must not be killed by navigation elsewhere.
         for (other, entry) in sessions.sorted(by: { $0.value.lastUse < $1.value.lastUse }) where other != key && entry.active == 0 {
             if let process = try? await entry.task.value, process.hasRecentMediaActivity { continue }
@@ -100,6 +102,7 @@ public actor LocalJarHost {
                     if let pluginData { data = pluginData }
                     else { data = try await PluginDownloads.shared.data(at: jarURL, http: http) }
                     if runtime == .python { try PluginDownloads.refuseWebPageScript(data) }
+                    if runtime == .jar { try EmbeddedJarHost.refuseNonArchive(data) }
                     // A private script runs from a session file that its host deletes as it reads it (PrivateScript).
                     let sealed = script && catPawOpen == nil && PrivateScript.header(of: data) != nil
                     let contents = sealed ? Data(try PrivateScript.open(String(decoding: data, as: UTF8.self)).utf8) : data
@@ -121,6 +124,11 @@ public actor LocalJarHost {
                     // The starting call's sign-ins, for a spider that reads them in init().
                     else { input["drives"] = DriveAccess.call?.values ?? [:] }
                     if sealed { input["scriptEphemeral"] = true }
+                    if catPawOpen != nil, let settings = await PluginDownloads.shared.settings(beside: jarURL, http: http) {
+                        let file = job.appendingPathComponent("index.config.js")
+                        try settings.write(to: file)
+                        input["settings"] = file.path
+                    }
                     // Cloudflare's check: the app fetches for the spider once a site shows it (CloudflareRelay).
                     if runtime == .python, case .object(let relay) = await CloudflareRelay.shared.settings(),
                        let port = relay["port"]?.int, let token = relay["token"]?.string {
@@ -210,7 +218,7 @@ public actor LocalJarHost {
 /// The serial queue owns the process's input and lifetime; atomic response files avoid pipe buffering/deadlock.
 final class LocalJarProcess: @unchecked Sendable {
     private let process = Process()
-    private let input = Pipe()
+    private let input = Pipe.toPluginHost()
     private let queue = DispatchQueue(label: "tvbox.jar-session")
     private let job: URL
     private let output = Pipe()
@@ -230,6 +238,12 @@ final class LocalJarProcess: @unchecked Sendable {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: job.appendingPathComponent("proxy-active").path),
               let date = attributes[.modificationDate] as? Date else { return false }
         return Date().timeIntervalSince(date) < 300
+    }
+    /// The host's proxy is answering a request right now (`proxy-serving`, written by `host.py` while a
+    /// request is under way): retiring the process would cut that answer and kill the port its covers
+    /// and pages were handed out on.
+    var isServingProxy: Bool {
+        FileManager.default.fileExists(atPath: job.appendingPathComponent("proxy-serving").path)
     }
 
     init(host: URL, job: URL, request: URL, cacheRoot: URL, profile: URL, context: String, timeout: TimeInterval = 60, runtime: SourceRuntime = .jar, accounts: Bool = true, concurrent: Bool = false) throws {
@@ -267,17 +281,17 @@ final class LocalJarProcess: @unchecked Sendable {
             if data.isEmpty { handle.readabilityHandler = nil }
         }
         process.terminationHandler = { process in
-            PluginChildren.ended(process.processIdentifier)
+            PluginChildren.shared.ended(process.processIdentifier)
             Diagnostics.shared.record(process.terminationStatus == 0 ? .info : .warning, "jar.process", "\(context) exited status=\(process.terminationStatus) reason=\(process.terminationReason.rawValue)")
         }
         do { try process.run() }
         catch { output.fileHandleForReading.readabilityHandler = nil; throw error }
-        PluginChildren.started(process)
+        PluginChildren.shared.started(process)
         Diagnostics.shared.record(.info, "jar.process", "\(context) started pid=\(process.processIdentifier)")
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 60, repeating: 60)
         timer.setEventHandler { [weak self] in
-            guard let self, !self.hasRecentMediaActivity, Date().timeIntervalSince(self.lastUse) > 300 else { return }
+            guard let self, !self.isServingProxy, !self.hasRecentMediaActivity, Date().timeIntervalSince(self.lastUse) > 300 else { return }
             self.shutdown()
         }
         self.timer = timer; timer.resume()
@@ -344,7 +358,8 @@ final class LocalJarProcess: @unchecked Sendable {
         let given = drives.flatMap { try? JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) } ?? [String: Any]()
         let command: [String: Any] = ["id": id, "params": params, "drives": given]
         var data = try JSONSerialization.data(withJSONObject: command); data.append(0x0A)
-        try input.fileHandleForWriting.write(contentsOf: data)
+        do { try input.fileHandleForWriting.write(contentsOf: data) }
+        catch { throw TVError.unsupported(L10n.text("The plugin stopped unexpectedly. Retry this source.")) }
         return job.appendingPathComponent("responses/" + id + ".json")
     }
 

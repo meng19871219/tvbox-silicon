@@ -101,12 +101,51 @@ private func fixture(_ name: String, _ ext: String) throws -> Data {
     #expect(channels.map(\.headers["Referer"]) == [nil, "https://example.com/", nil, nil])
     #expect(channels[0].group == "央视频道")
 }
+/// #6614: a list can name one agent for the whole list on its `#EXTM3U` header; entries naming their own keep it.
+@Test func m3uHeaderAgentAppliesToEveryEntry() throws {
+    let text = """
+    #EXTM3U http-user-agent="ListAgent" http-referrer="https://list.example/"
+    #EXTINF:-1,Plain
+    https://example.com/plain.m3u8
+    #EXTINF:-1 http-user-agent="EntryAgent",Own
+    https://example.com/own.m3u8
+    #EXTINF:-1,Option
+    #EXTVLCOPT:http-user-agent=OptionAgent
+    https://example.com/option.m3u8
+    """
+    let channels = try Playlist.parse(text, origin: base, headers: ["User-Agent": "Default"])
+    #expect(channels.map(\.headers["User-Agent"]) == ["ListAgent", "EntryAgent", "OptionAgent"])
+    #expect(channels.map(\.headers["Referer"]) == ["https://list.example/", "https://list.example/", "https://list.example/"])
+}
+@Test func m3uAttributeParsingEdgeCases() throws {
+    let text = """
+    #EXTM3U url-tvg="https://fallback.example/a.xml" x-tvg-url="https://primary.example/b.xml"
+    #EXTINF:-1 tvg-id="  " tvg-name="CCTV1"tvg-logo="https://img.example/logo.png?w=200&h=100" group-title="News, Sports" http-referer="https://ref1.example/" http-referrer="https://ref2.example/" group-title="Ignored",Channel, One
+    https://example.com/1.m3u8
+    #EXTINF:-1 foo="bar"catchup-source="/{utc}" tvg-id="id-2" tvg-name="Fallback"
+    https://example.com/2.m3u8
+    """
+    #expect(Playlist.guideAddress(in: text) == "https://primary.example/b.xml")
+    let channels = try Playlist.parse(text, origin: base)
+    #expect(channels.count == 2)
+    #expect(channels[0].name == "Channel, One")
+    #expect(channels[0].group == "News, Sports")
+    #expect(channels[0].guideID == "CCTV1")
+    #expect(channels[0].logo?.absoluteString == "https://img.example/logo.png?w=200&h=100")
+    #expect(channels[0].headers["Referer"] == "https://ref2.example/")
+    #expect(channels[1].name == L10n.text("Unnamed channel"))
+    #expect(channels[1].guideID == "id-2")
+    #expect(channels[1].catchup == nil)
+}
 @Test func txtGroupsAndDeduplication() throws {
     let text = "新闻,#genre#\n一台,https://example.com/1.m3u8\n一台,https://example.com/1.m3u8\n体育,#genre#\n二台,https://example.com/2.m3u8"
     let channels = try Playlist.parse(text, origin: base)
     #expect(channels.count == 2)
     #expect(channels[0].group == "新闻")
     #expect(channels[1].group == "体育")
+    // #10750: an annotated group line still names the group.
+    let annotated = try Playlist.parse("抖音K歌,#genre#,DE=3\n一台,https://example.com/1.m3u8", origin: base)
+    #expect(annotated.first?.group == "抖音K歌")
     #expect(throws: (any Error).self) { try Playlist.parse("<html>502 Bad Gateway</html>", origin: base) }
 }
 /// #679: a channel listed again in its group, or with TVBox's `url1#url2`, is one channel with several lines.
@@ -328,4 +367,30 @@ private func fixture(_ name: String, _ ext: String) throws -> Data {
     #expect(result.nativeLibraries == 1)
     #expect(result.status == 1001)
     #expect(result.instructions == 0)
+}
+
+/// `vod_duration` (#7409): minutes, clock time and words all read as minutes; anything else is nil.
+@Test func videoDurationReadsAsMinutes() {
+    #expect(Video.durationMinutes("102") == 102)
+    #expect(Video.durationMinutes("1:42:10") == 102)
+    #expect(Video.durationMinutes("42:10") == 42)
+    #expect(Video.durationMinutes("102分钟") == 102)
+    #expect(Video.durationMinutes("1小时42分") == 102)
+    #expect(Video.durationMinutes("1小時42分鐘") == 102)
+    #expect(Video.durationMinutes("1时42分") == 102)
+    #expect(Video.durationMinutes("1H42M") == 102)
+    #expect(Video.durationMinutes("6120") == nil)
+    #expect(Video.durationMinutes("9223372036854775807:1:1") == nil)
+    #expect(Video.durationMinutes("") == nil)
+    #expect(Video.durationMinutes("HD") == nil)
+    #expect(Video.durationMinutes("0") == nil)
+}
+
+/// The file size a copy names (#5707), for sorting copies largest first.
+@Test func copySizeReadsFromTitle() {
+    #expect(VideoQualityHint.sizeBytes("S01E01 [4.20GB]") == Int64(4.20 * 1_073_741_824))
+    #expect(VideoQualityHint.sizeBytes("850MB") == Int64(850 * 1_048_576))
+    #expect(VideoQualityHint.sizeBytes("1080P") == nil)
+    #expect(VideoQualityHint.largestFirst(["a", "b 900MB", "c", "d 1.5GB"], text: { $0 }) == ["d 1.5GB", "b 900MB", "a", "c"])
+    #expect(VideoQualityHint.sizeBytes("") == nil)
 }

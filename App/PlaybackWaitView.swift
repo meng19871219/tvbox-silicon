@@ -36,14 +36,18 @@ struct PlaybackWait: Equatable {
     /// Opens the Episodes or Channel List sheet, where the player offers one; nil leaves the hint as words.
     var openLines: (() -> Void)? = nil
     /// iPhone and iPad, sideways: where the player's top row ends while its controls show, from the top of the screen.
-    /// A stall's words go under it then: at the bottom they sat on the time and Speed/Episodes row (12-17).
+    /// The words go under it then, a stall's (12-17) and the first load's alike (#8439): at the bottom they sat on the
+    /// time and Speed/Episodes row and the seek bar (`PlaybackWaitPlacement`).
     var controlsTop: CGFloat? = nil
     let state: @MainActor (TimeInterval) -> PlaybackWait
+    /// Whether the player still waits, asked while the words show: they stayed up over the next episode while it played,
+    /// when the queue moved on to it (#10624).
+    var waits: @MainActor () -> Bool = { true }
     /// Fades in, but goes at once: the start's wait leaves through its dots by itself (`PlaybackWaitLayer`).
     static let transition = AnyTransition.asymmetric(insertion: .opacity, removal: .identity)
     var view: some View {
         PlaybackWaitView(artwork: artwork, starting: starting, showsWords: showsWords, appearAfter: appearAfter,
-                         since: since, openLines: openLines, controlsTop: starting ? nil : controlsTop, state: state).id(starting)
+                         since: since, openLines: openLines, controlsTop: controlsTop, waits: waits, state: state).id(starting)
     }
 }
 
@@ -58,6 +62,8 @@ struct PlaybackWaitView: View {
     var openLines: (() -> Void)? = nil
     /// `PlaybackWaitContent.controlsTop`.
     var controlsTop: CGFloat? = nil
+    /// `PlaybackWaitContent.waits`.
+    var waits: @MainActor () -> Bool = { true }
     let state: @MainActor (TimeInterval) -> PlaybackWait
     @State private var started: Date
     @State private var poster: CGImage?
@@ -70,13 +76,15 @@ struct PlaybackWaitView: View {
     /// was: the wait's own start, and the cover already decoded, in its first frame. Starting over, the cover went and
     /// faded back and the words hid again, as if the video had loaded and then gone back to waiting.
     init(artwork: PlaybackArtwork, starting: Bool, showsWords: Bool = true, appearAfter: TimeInterval = 0, since: Date? = nil,
-         openLines: (() -> Void)? = nil, controlsTop: CGFloat? = nil, state: @escaping @MainActor (TimeInterval) -> PlaybackWait) {
+         openLines: (() -> Void)? = nil, controlsTop: CGFloat? = nil, waits: @escaping @MainActor () -> Bool = { true },
+         state: @escaping @MainActor (TimeInterval) -> PlaybackWait) {
         self.controlsTop = controlsTop
         self.artwork = artwork
         self.starting = starting
         self.showsWords = showsWords
         self.appearAfter = appearAfter
         self.openLines = openLines
+        self.waits = waits
         self.state = state
         _started = State(initialValue: since ?? Date())
         _poster = State(initialValue: starting ? artwork.poster.flatMap { PosterPalette.cachedImage($0, headers: artwork.headers) } : nil)
@@ -189,7 +197,8 @@ struct PlaybackWaitView: View {
         // the subtitles' band (#6504), just above the scrubber (its top is about 62 pt up). The small print is one
         // detail line and one step at most (`WaitDetails`), lifted out of the stack with `detailsReserve`.
         // While the controls show, the time and the Speed and Episodes buttons sit there, with the title and tags over
-        // them: a stall's words hang under the top row instead, clear of the play button, and go back when they hide.
+        // them: the words hang under the top row instead, clear of the play button, and go back when they hide. The
+        // first load's too, once its stream has a timeline and the seek bar is up but no picture has come yet (#8439).
         if let controlsTop {
             return WaitLayout(card: picture, axis: axis, wordsTop: controlsTop + 12, inlineCaption: true, detailsAbove: false)
         }
@@ -212,7 +221,7 @@ struct PlaybackWaitView: View {
     private func words(in size: CGSize, layout: WaitLayout) -> some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
             let elapsed = max(0, timeline.date.timeIntervalSince(started))
-            let wait = elapsed >= appearAfter ? state(elapsed) : nil
+            let wait = elapsed >= appearAfter && waits() ? state(elapsed) : nil
             let stack = VStack(spacing: 10) {
                 if let wait {
                     // Sideways, the small print goes above the words, out of the subtitles' band (#6504). Upright,

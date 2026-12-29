@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import Observation
 
 /// A comic's chapter kept for reading without a connection (#3700): its page addresses as the source listed them and
@@ -179,13 +180,15 @@ public final class ComicDownloadIndex: @unchecked Sendable {
 
 /// How cached chapters are fetched: the app's source runtime, or a test's stand-in.
 public struct ComicDownloadFetcher: Sendable {
-    public var pages: @Sendable (MangaComic, String?) async throws -> [String]
+    /// A chapter's page addresses; `fresh` asks the source again instead of taking the runtime's kept
+    /// page list, whose addresses may be the expired ones a relist exists to replace.
+    public var pages: @Sendable (MangaComic, String?, Bool) async throws -> [String]
     public var page: @Sendable (MangaComic, String?, String) async throws -> Data
     public var cover: @Sendable (MangaComic) async -> Data?
     /// How long to wait before asking again after a failure (`ComicDownloadRetry.delay`), nil to give up.
     public var retry: @Sendable (Error, Int) -> Duration?
 
-    public init(pages: @escaping @Sendable (MangaComic, String?) async throws -> [String],
+    public init(pages: @escaping @Sendable (MangaComic, String?, Bool) async throws -> [String],
                 page: @escaping @Sendable (MangaComic, String?, String) async throws -> Data,
                 cover: @escaping @Sendable (MangaComic) async -> Data? = { _ in nil },
                 retry: @escaping @Sendable (Error, Int) -> Duration? = { ComicDownloadRetry.delay(after: $0, failures: $1) }) {
@@ -195,7 +198,10 @@ public struct ComicDownloadFetcher: Sendable {
     /// As the reader asks: the source's page list, and each page through `MangaImages` with the source's own request
     /// and hooks. Pages skip the reading cache, which they would only fill twice.
     public static let live = ComicDownloadFetcher(
-        pages: { comic, chapter in try await MangaRuntime.shared.pages(comic.sourceKey, comic: comic.id, chapter: chapter) },
+        pages: { comic, chapter, fresh in
+            if fresh { await MangaRuntime.shared.forgetPages(comic.sourceKey, comic: comic.id, chapter: chapter) }
+            return try await MangaRuntime.shared.pages(comic.sourceKey, comic: comic.id, chapter: chapter)
+        },
         page: { comic, chapter, url in
             try await MangaImages.shared.data(source: comic.sourceKey, url: url, kind: .page, comic: comic.id, chapter: chapter, keeps: false)
         },
@@ -278,6 +284,9 @@ public enum ComicDownloadRetry {
     }
     /// Comics with cached chapters, most recently added first.
     public private(set) var comics: [ComicDownloadedComic] = []
+    /// Chapters are waiting because Cache on Wi-Fi Only is on and this device is off Wi-Fi; they go on by
+    /// themselves when Wi-Fi is back, as episode downloads do.
+    public private(set) var waitingForWifi = false
     public let root: URL
     /// Called each time a chapter starts. The iOS app uses it to keep downloads going in the background.
     @ObservationIgnored public var onStart: (@MainActor () -> Void)?
@@ -286,6 +295,17 @@ public enum ComicDownloadRetry {
 
     @ObservationIgnored let index: ComicDownloadIndex
     @ObservationIgnored private let fetcher: ComicDownloadFetcher
+    /// Where the Cache on Wi-Fi Only switch is read from: the same key episode downloads keep it under.
+    @ObservationIgnored private let defaults: UserDefaults
+    /// A test's stand-in for the network monitor: whether the network is one Wi-Fi Only waits out.
+    @ObservationIgnored private let offWifiStandIn: (@Sendable () -> Bool)?
+    /// The monitor's last word; unknown counts as off Wi-Fi, so nothing starts on mobile data in the moment
+    /// before its first update when Wi-Fi Only is on.
+    @ObservationIgnored private var offWifiNow = true
+    @ObservationIgnored private var monitor: NWPathMonitor?
+    @ObservationIgnored private var defaultsObserver: (any NSObjectProtocol)?
+    /// The Wi-Fi Only switch as last seen, so only a change to it reschedules the queue.
+    @ObservationIgnored private var wifiOnlySeen = false
     @ObservationIgnored private var positions: [String: Int] = [:]
     @ObservationIgnored private var running: [String: (run: UUID, task: Task<Void, Never>)] = [:]
     /// Pages saved by running chapters, shown once a second rather than on every page.
@@ -299,9 +319,12 @@ public enum ComicDownloadRetry {
     @ObservationIgnored private let chapterRows = ComicDownloadPaths.chapterRows()
     @ObservationIgnored private let comicRows = ComicDownloadPaths.comicRows()
 
-    public init(root: URL = ComicDownloadLibrary.defaultRoot, fetcher: ComicDownloadFetcher = .live, index: ComicDownloadIndex? = nil, starts: Bool = true) {
+    public init(root: URL = ComicDownloadLibrary.defaultRoot, fetcher: ComicDownloadFetcher = .live, index: ComicDownloadIndex? = nil, starts: Bool = true,
+                defaults: UserDefaults = .standard, offWifi: (@Sendable () -> Bool)? = nil) {
         self.root = root
         self.fetcher = fetcher
+        self.defaults = defaults
+        self.offWifiStandIn = offWifi
         self.index = index ?? (root == Self.defaultRoot ? .shared : ComicDownloadIndex(root: root))
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         #if os(iOS)
@@ -309,6 +332,27 @@ public enum ComicDownloadRetry {
         var folder = root; try? folder.setResourceValues(values)
         #endif
         load()
+        if offWifiStandIn == nil {
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { [weak self] path in
+                // The networks episode downloads' Wi-Fi Only session refuses: cellular, and a personal
+                // hotspot (an "expensive" network); no connection at all waits too, as its
+                // waitsForConnectivity does.
+                let offWifi = path.status != .satisfied || path.isExpensive || path.usesInterfaceType(.cellular)
+                Task { @MainActor in self?.pathChanged(offWifi: offWifi) }
+            }
+            monitor.start(queue: DispatchQueue(label: "ComicDownloadLibrary", qos: .utility))
+            self.monitor = monitor
+        }
+        // The switch lives in Settings and is written through `DownloadLibrary`; hearing the defaults
+        // change is what stops chapters already running when it is turned on off Wi-Fi, and starts the
+        // waiting ones when it is turned off.
+        // Every write to these defaults posts this (reading positions, other settings), so only a change to
+        // the switch itself reschedules.
+        wifiOnlySeen = defaults.bool(forKey: "downloadsWifiOnly")
+        defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: defaults, queue: nil) { [weak self] _ in
+            Task { @MainActor in self?.wifiOnlyMaybeChanged() }
+        }
         if starts { Task { @MainActor in self.schedule() } }
     }
 
@@ -439,7 +483,37 @@ public enum ComicDownloadRetry {
 
     // MARK: Running
 
+    /// Whether Cache on Wi-Fi Only holds the queue right now.
+    private var heldForWifi: Bool { defaults.bool(forKey: "downloadsWifiOnly") && (offWifiStandIn?() ?? offWifiNow) }
+
+    private func wifiOnlyMaybeChanged() {
+        let now = defaults.bool(forKey: "downloadsWifiOnly")
+        guard now != wifiOnlySeen else { return }
+        wifiOnlySeen = now
+        schedule()
+    }
+
+    private func pathChanged(offWifi: Bool) {
+        guard offWifi != offWifiNow else { return }
+        offWifiNow = offWifi
+        schedule()
+    }
+
     private func schedule() {
+        if heldForWifi {
+            // Pages come through the reader's own requests (`MangaImages`), whose session is shared, so
+            // unlike episode downloads there is no session rule to switch: the queue itself waits.
+            // Chapters already running go back to waiting and go on from their next missing page.
+            if !running.isEmpty {
+                for id in Array(running.keys) { stop(id); update(id) { $0.status = .queued } }
+                save()
+            }
+            let waiting = items.contains { $0.status == .queued }
+            if waitingForWifi != waiting { waitingForWifi = waiting }
+            ticker?.cancel(); ticker = nil
+            return
+        }
+        if waitingForWifi { waitingForWifi = false }
         for item in items where item.status == .queued {
             guard running.count < Self.chaptersAtOnce else { break }
             start(item.id)
@@ -485,67 +559,117 @@ public enum ComicDownloadRetry {
         let folder = ComicDownloadPaths.chapterFolder(root, comic: comic.identity, chapter: chapter ?? "")
         var pages = item(id: id)?.pages ?? []
         let listed = pages.isEmpty
-        if listed { pages = try await list(id, run: run, comic: comic, chapter: chapter) }
+        if listed {
+            pages = try await list(id, run: run, comic: comic, chapter: chapter, fresh: false)
+            guard isCurrent(id, run) else { throw CancellationError() }
+            let listedPages = pages
+            update(id) { $0.pages = listedPages; $0.saved = 0 }
+            save()
+        }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         do {
             try await fetch(id, run: run, comic: comic, chapter: chapter, pages: pages, into: folder)
         } catch where !listed && !(error is CancellationError) {
-            // Addresses listed before a pause or a relaunch may have expired: list the chapter again, once.
-            let again = try await list(id, run: run, comic: comic, chapter: chapter)
-            if again.count != pages.count { Self.clear(folder) }
+            guard isCurrent(id, run) else { throw CancellationError() }
+            // Addresses listed before a pause or a relaunch may have expired: list the chapter again, once,
+            // past the runtime's kept page list, which holds those same addresses.
+            let again = try await list(id, run: run, comic: comic, chapter: chapter, fresh: true)
+            guard isCurrent(id, run) else { throw CancellationError() }
+            // Files the new list no longer names are invalidated before the new list is saved, so the
+            // saved list never points at another page's bytes; a deletion that fails fails the chapter
+            // with the old list still saved, and Retry tries the whole relist again.
+            if again.count != pages.count { try Self.clear(folder) }
+            else {
+                // Same count is not the same chapter: a page whose address moved (reordered, replaced) leaves
+                // the file at its index holding another page, which fetch would keep and mark completed.
+                for index in again.indices where again[index] != pages[index] {
+                    let file = ComicDownloadPaths.page(folder, index)
+                    if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
+                }
+            }
             pages = again
+            let kept = pages.indices.filter { FileManager.default.fileExists(atPath: ComicDownloadPaths.page(folder, $0).path) }.count
+            update(id) { $0.pages = again; $0.saved = kept }
+            save()
             try await fetch(id, run: run, comic: comic, chapter: chapter, pages: pages, into: folder)
         }
-        if !FileManager.default.fileExists(atPath: ComicDownloadPaths.cover(root, comic: comic.identity).path), let cover = await fetcher.cover(comic) {
-            try? cover.write(to: ComicDownloadPaths.cover(root, comic: comic.identity), options: .atomic)
+        guard isCurrent(id, run) else { throw CancellationError() }
+        let coverFile = ComicDownloadPaths.cover(root, comic: comic.identity)
+        if !FileManager.default.fileExists(atPath: coverFile.path), let cover = await fetcher.cover(comic) {
+            guard isCurrent(id, run) else { throw CancellationError() }
+            // Staged off the main actor under this run's own name, renamed into place only if this run
+            // is still the current one: a stopped run writes no cover for a chapter that was removed,
+            // and a cover another chapter landed meanwhile is not overwritten.
+            let staged = coverFile.deletingLastPathComponent().appending(path: ".cover-\(run.uuidString).tmp")
+            defer { try? FileManager.default.removeItem(at: staged) }
+            var stagedCover = false
+            do { try await Task.detached { try cover.write(to: staged) }.value; stagedCover = true } catch {}
+            guard isCurrent(id, run) else { throw CancellationError() }
+            if stagedCover { try? FileManager.default.moveItem(at: staged, to: coverFile) }
         }
+        guard isCurrent(id, run) else { throw CancellationError() }
         let size = await Task.detached { DownloadLibrary.allocatedSize(folder) }.value
+        guard isCurrent(id, run) else { throw CancellationError() }
         let count = pages.count
         finish(id, run: run) { $0.status = .completed; $0.saved = count; $0.size = size; $0.finished = Date() }
     }
 
-    /// The chapter's pages from its source, after the source's previous list finished.
-    private func list(_ id: String, run: UUID, comic: MangaComic, chapter: String?) async throws -> [String] {
+    /// The chapter's pages from its source, after the source's previous list finished. Saving the list is
+    /// the caller's: a relist invalidates the files the new list moved before the new list is saved.
+    private func list(_ id: String, run: UUID, comic: MangaComic, chapter: String?, fresh: Bool) async throws -> [String] {
         let previous = listing[comic.sourceKey], fetcher = fetcher
         let work = Task { () async throws -> [String] in
             await previous?.value
-            return try await ComicDownloadRetry.run(fetcher.retry) { try await fetcher.pages(comic, chapter) }
+            return try await ComicDownloadRetry.run(fetcher.retry) { try await fetcher.pages(comic, chapter, fresh) }
         }
         listing[comic.sourceKey] = Task { _ = try? await work.value }
         let pages = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
         guard isCurrent(id, run) else { throw CancellationError() }
-        update(id) { $0.pages = pages; $0.saved = 0 }
-        save()
         return pages
     }
 
     /// The pages not on disk yet, `pagesAtOnce` at a time. A page that fails after its retries fails the chapter once
     /// the others are in, so Retry has only it left to fetch; without a connection the chapter stops at once.
+    /// Each page is staged by its child task, off the main actor, in this run's own folder beside the
+    /// chapter's; only this loop renames a staged page into the chapter, after checking the run is
+    /// still current, with no suspension between the check and the rename. stop() only cancels, and a
+    /// fetch that answers anyway (or after remove + re-download recreated the folder) stages into the
+    /// old run's folder and is discarded with it, never landing in a newer run's chapter.
     private func fetch(_ id: String, run: UUID, comic: MangaComic, chapter: String?, pages: [String], into folder: URL) async throws {
+        guard isCurrent(id, run) else { throw CancellationError() }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let missing = pages.indices.filter { !FileManager.default.fileExists(atPath: ComicDownloadPaths.page(folder, $0).path) }
         counts[id] = pages.count - missing.count
+        guard !missing.isEmpty else { return }
+        let staging = folder.deletingLastPathComponent().appending(path: ".staging-\(run.uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
         let fetcher = fetcher
         var failure: Error?
-        try await withThrowingTaskGroup(of: Error?.self) { group in
+        try await withThrowingTaskGroup(of: (Int, Result<URL, Error>).self) { group in
             var next = missing.makeIterator()
             func add(_ index: Int) {
-                let url = pages[index], file = ComicDownloadPaths.page(folder, index)
+                let url = pages[index], staged = staging.appending(path: String(format: "%04d", index + 1))
                 group.addTask {
                     do {
                         let data = try await ComicDownloadRetry.run(fetcher.retry) { try await fetcher.page(comic, chapter, url) }
-                        try data.write(to: file, options: .atomic)
-                        return nil
-                    } catch { return error }
+                        try data.write(to: staged)
+                        return (index, .success(staged))
+                    } catch { return (index, .failure(error)) }
                 }
             }
             for _ in 0..<Self.pagesAtOnce { if let index = next.next() { add(index) } }
-            while let result = try await group.next() {
+            while let (index, result) = try await group.next() {
                 guard isCurrent(id, run) else { throw CancellationError() }
-                if let result {
-                    if result is CancellationError || ComicDownloadRetry.stopsChapter(result) { throw result }
-                    failure = failure ?? result
-                } else {
-                    counts[id, default: 0] += 1
+                switch result {
+                case .success(let staged):
+                    do {
+                        try FileManager.default.moveItem(at: staged, to: ComicDownloadPaths.page(folder, index))
+                        counts[id, default: 0] += 1
+                    } catch { failure = failure ?? error }
+                case .failure(let error):
+                    if error is CancellationError || ComicDownloadRetry.stopsChapter(error) { throw error }
+                    failure = failure ?? error
                 }
                 if let index = next.next() { add(index) }
             }
@@ -553,9 +677,9 @@ public enum ComicDownloadRetry {
         if let failure { throw failure }
     }
 
-    private nonisolated static func clear(_ folder: URL) {
-        try? FileManager.default.removeItem(at: folder)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    private nonisolated static func clear(_ folder: URL) throws {
+        if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     }
 
     private func finish(_ id: String, run: UUID, _ change: (inout ComicDownload) -> Void) {

@@ -25,6 +25,9 @@ import TVCore
     private var sandboxAppTransaction: Bool?
 
     private static let cacheKey = "account.cached"
+    /// The Apple user ID this device signed in with, so its credential state can be asked again (#10080).
+    /// The server keeps its own copy; this one never leaves the device.
+    private static let appleUserKey = "account.appleUserID"
     private static let ownsKeychainKey = "account.ownsKeychain"
     private static let appleWebKey = "account.appleWeb"
 
@@ -48,6 +51,33 @@ import TVCore
             else { AccountKeychain.saveTelegramLogin(nil) }
         }
         publishMember()
+        // Revoking Sign in with Apple in the system's Settings while the app is around (#10080).
+        NotificationCenter.default.addObserver(forName: ASAuthorizationAppleIDProvider.credentialRevokedNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.checkAppleCredential(told: true) }
+        }
+    }
+
+    /// Sign in with Apple was revoked for this app: an account whose one way in was Apple signs out here
+    /// instead of still showing as signed in with Apple (#10080).
+    private func appleRevoked() {
+        UserDefaults.standard.removeObject(forKey: Self.appleUserKey)
+        if account?.appleRevocationSignsOut == true { signedOutLocally() }
+    }
+
+    /// Asks Apple whether the credential this device signed in with still stands, as Apple asks apps to on
+    /// launch: revoked signs an Apple-only account out (#10080). Only revoked: "not found" is also the answer while the
+    /// device is signed out of iCloud, and "transferred" when the app changes teams. No answer changes nothing.
+    /// `told`: Apple said a credential was revoked, which is all there is to go by for a sign-in from before its ID
+    /// was kept.
+    private func checkAppleCredential(told: Bool = false) async {
+        guard AppleSignInSupport.native, account?.has("apple") == true else { return }
+        guard let userID = UserDefaults.standard.string(forKey: Self.appleUserKey), !userID.isEmpty else {
+            if told { appleRevoked() }
+            return
+        }
+        guard let state = try? await ASAuthorizationAppleIDProvider().credentialState(forUserID: userID) else { return }
+        if state == .revoked { appleRevoked() }
     }
 
     /// What Python and JavaScript sources may read of the account once the viewer allows their subscription
@@ -136,6 +166,7 @@ import TVCore
     }
 
     private func signedOutLocally() {
+        UserDefaults.standard.removeObject(forKey: Self.appleUserKey)
         AccountKeychain.save(nil)
         keep(nil)
         setTelegramLogin(nil)
@@ -149,6 +180,8 @@ import TVCore
             if account != nil { keep(nil) }
             return
         }
+        await checkAppleCredential()
+        guard AccountKeychain.token() != nil else { return }
         if !force, let refreshed, Date().timeIntervalSince(refreshed) < 300 { return }
         do {
             keep(try await AccountService.account(token: token))
@@ -165,6 +198,7 @@ import TVCore
         defer { busy = false }
         finish(try await AccountService.signInWithApple(identityToken: credential.identityToken, authorizationCode: credential.authorizationCode,
                                                          name: credential.name, token: AccountKeychain.token()))
+        UserDefaults.standard.set(credential.userID, forKey: Self.appleUserKey)
         refreshed = Date()
     }
 
@@ -333,8 +367,16 @@ import TVCore
         keep(try await withSession { try await AccountService.setSharing(sharing, token: $0) })
     }
 
+    func setName(_ name: String) async throws {
+        keep(try await withSession { try await AccountService.setName(name, token: $0) })
+    }
+
     func setHistoryShown(_ shown: Bool) async throws {
         keep(try await withSession { try await AccountService.setHistoryShown(shown, token: $0) })
+    }
+
+    func setShelfShown(_ shown: Bool) async throws {
+        keep(try await withSession { try await AccountService.setShelfShown(shown, token: $0) })
     }
 
     /// Recommends a title with a note (on the profile, and at its own web page); again for the same title changes the
@@ -342,6 +384,18 @@ import TVCore
     func recommend(work: String, note: String) async throws -> Audience.Recommendation {
         try await withSession(busy: false) { try await AccountService.recommend(work: work, note: note, token: $0) }
     }
+
+    // Recaps shared as web pages (Recap.swift).
+    func recaps() async throws -> [Recap.Page] { try await withSession(busy: false) { try await Recap.mine(token: $0) } }
+    func shareRecap(_ body: Recap.Body) async throws -> Recap.Page { try await withSession(busy: false) { try await Recap.share(body, token: $0) } }
+    func removeRecap(_ id: String) async throws { try await withSession(busy: false) { try await Recap.remove(id, token: $0) } }
+
+    // Danmaku viewers send each other (ViewerDanmaku.swift).
+    func sendDanmaku(_ text: String, at time: Double, color: UInt32, to video: ViewerDanmaku.Video) async throws -> ViewerDanmaku.Comment {
+        try await withSession(busy: false) { try await ViewerDanmaku.send(text, at: time, color: color, to: video, token: $0) }
+    }
+    func deleteDanmaku(_ id: String) async throws { try await withSession(busy: false) { try await ViewerDanmaku.delete(id, token: $0) } }
+    func reportDanmaku(_ id: String) async throws { try await withSession(busy: false) { try await ViewerDanmaku.report(id, token: $0) } }
 
     func deleteRecommendation(_ id: String) async throws {
         try await withSession(busy: false) { try await AccountService.deleteRecommendation(id, token: $0) }
@@ -398,6 +452,8 @@ import TVCore
 
 /// What Sign in with Apple gave, as the accounts server takes it.
 struct AppleCredential: Sendable {
+    /// Apple's user ID for this person and app, kept to ask its credential state again (#10080).
+    let userID: String
     let identityToken: String
     let authorizationCode: String?
     /// Only the first time someone signs in to the app.
@@ -406,6 +462,7 @@ struct AppleCredential: Sendable {
     init?(_ authorization: ASAuthorization) {
         guard let credential = authorization.credential as? ASAuthorizationAppleIDCredential,
               let token = credential.identityToken.flatMap({ String(data: $0, encoding: .utf8) }) else { return nil }
+        userID = credential.user
         identityToken = token
         authorizationCode = credential.authorizationCode.flatMap { String(data: $0, encoding: .utf8) }
         name = credential.fullName.map { PersonNameComponentsFormatter().string(from: $0) }.flatMap { $0.isEmpty ? nil : $0 }

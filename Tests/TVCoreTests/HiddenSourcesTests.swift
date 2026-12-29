@@ -16,6 +16,9 @@ private func source(_ key: String) -> Site {
     #expect(!hidden.contains(site, origin: origin))
     hidden.toggle(site, origin: origin)
     #expect(hidden.contains(site, origin: origin))
+    #expect(hidden.containsAll([site], origin: origin))
+    #expect(!hidden.containsAll([site, source("b")], origin: origin))
+    #expect(!hidden.containsAll([], origin: origin))
     #expect(HiddenSources(defaults: defaults).contains(site, origin: origin))
     #expect(!hidden.contains(site, origin: URL(string: "https://other.example/a.json")!))
     hidden.toggle(site, origin: origin)
@@ -23,6 +26,32 @@ private func source(_ key: String) -> Site {
     hidden.insert(site, origin: origin)
     hidden.insert(site, origin: origin)
     #expect(hidden.contains(site, origin: origin))
+}
+
+@Test @MainActor func hiddenSourcesFollowARefreshRedirect() throws {
+    let suite = "hidden.refresh." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let hidden = HiddenSources(defaults: defaults)
+    let entry = SubscriptionEntry(address: "https://example.org/latest")
+    let old = URL(string: "https://cdn.example/config?version=1")!
+    let new = URL(string: "https://cdn.example/config?version=2")!
+    let data = Data(#"{"sites":[{"key":"a","type":1,"api":"./api"}]}"#.utf8)
+    let first = try Subscription.parse(data, origin: old)
+    let refreshed = try Subscription.parse(data, origin: new)
+    var documents = [entry.address: first]
+    let before = try #require(Subscription.merge([first]))
+    hidden.insert(before.sites[0], origin: before.origin)
+    if let previous = entry.replaceCopy(with: refreshed, in: &documents) {
+        hidden.moveOrigin(from: previous, to: refreshed.origin)
+    }
+    let after = try #require(Subscription.merge(Array(documents.values)))
+    #expect(after.sites[0].origin(or: origin) == new)
+    #expect(HiddenSources(defaults: defaults).contains(after.sites[0], origin: after.origin))
+    #expect(!hidden.contains(source("a"), origin: old))
+    #expect(entry.replaceCopy(with: refreshed, in: &documents) == nil)
+    documents["https://example.org/other"] = refreshed
+    #expect(entry.replaceCopy(with: first, in: &documents) == nil)
 }
 
 @Test @MainActor func manySourcesHideAndShowInOneChange() throws {
@@ -165,4 +194,41 @@ private let builtIns = [Site(key: "builtin.bilibili", name: "Bilibili", type: 3,
     #expect(make(api: "./js/rule.js", ext: nil).duplicateKey(origin: one) != make(api: "./js/rule.js", ext: nil).duplicateKey(origin: two))
     #expect(make(api: "csp_Douban", ext: .string("")).duplicateKey(origin: one) == make(api: "csp_Douban", ext: nil).duplicateKey(origin: two))
     #expect(make(api: " ", ext: nil).duplicateKey(origin: one) == nil)
+}
+
+/// A CatPawOpen bundle's sources share the bundle's address as their api (#8628): its other sources are not repeats,
+/// while the same source from a second subscription to the bundle is one.
+@Test func duplicateKeyTellsABundlesSourcesApart() {
+    let one = URL(string: "https://one.example/config.json")!
+    let two = URL(string: "https://two.example/config.json")!
+    func make(_ path: String) -> Site {
+        Site(key: path, name: path, type: 3, api: "https://bundle.example/index.js.md5", raw: ["catPawOpen": .string(path)])
+    }
+    #expect(make("/spider/a/3").duplicateKey(origin: one) != make("/spider/b/3").duplicateKey(origin: one))
+    #expect(make("/spider/a/3").duplicateKey(origin: one) == make("/spider/a/3").duplicateKey(origin: two))
+}
+
+@Test @MainActor func copiedHidesStayAndLeaveTheProfilesOwn() throws {
+    let mainSuite = "hidden.main." + UUID().uuidString, otherSuite = "hidden.other." + UUID().uuidString
+    let mainDefaults = try #require(UserDefaults(suiteName: mainSuite)), otherDefaults = try #require(UserDefaults(suiteName: otherSuite))
+    defer {
+        mainDefaults.removePersistentDomain(forName: mainSuite)
+        otherDefaults.removePersistentDomain(forName: otherSuite)
+    }
+    let failing = source("failing"), shared = source("shared"), own = source("own")
+    let main = HiddenSources(defaults: mainDefaults)
+    main.setHidden([failing, shared], origin: origin, hidden: true)
+    HiddenSources(defaults: otherDefaults).setHidden([shared, own], origin: origin, hidden: true)
+    #expect(HiddenSources.mergeSavedKeys(main.savedKeys, into: otherDefaults) == 1)
+    #expect(HiddenSources.mergeSavedKeys(main.savedKeys, into: otherDefaults) == 0)
+    // The other profile's first open runs the one-time repairs, which showed sources that kept failing.
+    let health = SourceHealth(file: nil)
+    for _ in 0..<2 { health.record(failing, origin: origin, seconds: 1, error: Failure(), now: Date()) }
+    let other = HiddenSources(defaults: otherDefaults)
+    other.restoreAutoHidden([failing, shared, own], origin: origin, health: health)
+    #expect(other.containsAll([failing, shared, own], origin: origin))
+    // What that profile shows again stays shown, until the viewer copies once more.
+    other.toggle(shared, origin: origin)
+    #expect(!HiddenSources(defaults: otherDefaults).contains(shared, origin: origin))
+    #expect(main.contains(shared, origin: origin))
 }

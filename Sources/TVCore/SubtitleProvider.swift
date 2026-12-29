@@ -118,6 +118,19 @@ public struct SubtitleHint: Codable, Hashable, Sendable {
         self.fileName = fileName; self.languages = languages; self.movieHash = movieHash; self.fileSize = fileSize
     }
 
+    /// The hint with the words the viewer typed: another title is another work, so what was known of the first goes.
+    /// Nil without a title.
+    public func edited(title: String, season: String, episode: String) -> SubtitleHint? {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        var hint = self
+        if hint.title != title { hint.fileName = nil; hint.tmdbID = nil; hint.imdbID = nil; hint.titles = [] }
+        hint.title = title
+        hint.episode = Int(episode.trimmingCharacters(in: .whitespaces))
+        hint.season = Int(season.trimmingCharacters(in: .whitespaces)) ?? (hint.episode == nil ? nil : 1)
+        return hint
+    }
+
     /// The hint with the catalog's whole TMDB answer (#6487): the match, plus what its details know —
     /// the IMDb id, the year, and TMDB's names for the work. Details of another work are ignored.
     public func matched(_ answer: TMDBMatch.Answer) -> SubtitleHint {
@@ -163,8 +176,10 @@ public struct SubtitleHint: Codable, Hashable, Sendable {
         let parsed = SubtitleHint.title(video)
         let episode = SubtitleMatch.episode(episodeName) ?? fileName.flatMap(SubtitleMatch.episode)
         let named = fileName.flatMap(SubtitleHint.seasonInName) ?? SubtitleHint.seasonInName(episodeName)
+        // A drive folder's note can name the season its files don't (`【02 第二季】`).
+        let noted = episode == nil ? nil : SubtitleMatch.driveFile(episodeName).note.flatMap { SubtitleHint.title($0).season }
         // A film has no season; an episode without one named is in the first.
-        self.init(title: parsed.title, year: year.flatMap { Int($0.prefix(4)) }, season: parsed.season ?? named ?? episode?.season,
+        self.init(title: parsed.title, year: year.flatMap { Int($0.prefix(4)) }, season: parsed.season ?? named ?? noted ?? episode?.season,
                   episode: episode?.number, fileName: fileName, languages: languages)
     }
 

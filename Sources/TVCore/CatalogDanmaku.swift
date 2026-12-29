@@ -130,8 +130,17 @@ private final class DanmakuXMLReader: NSObject, XMLParserDelegate {
         guard name == "d", let p = attributes else { return }
         attributes = nil
         let fields = p.split(separator: ",", omittingEmptySubsequences: false)
-        if fields.count >= 4, let time = Double(fields[0]), let mode = Int(fields[1]), let color = UInt32(fields[3]),
+        if let time = fields.first.flatMap({ Double($0) }), fields.count >= 3, let mode = Int(fields[1]), let color = Self.color(fields),
            let comment = CatalogDanmakuComment(time: time, mode: mode, color: color, text: text) { comments.append(comment) }
+    }
+    /// Bilibili's own lines are time,mode,size,color and four more. Some CatPawOpen bundles write their danmu_api's JSON
+    /// fields into the XML as they are, time,mode,color,[source]: with the source read as the color, every comment was
+    /// dropped (#8803). A line that short whose third field is no text size has its color there.
+    private static func color(_ fields: [Substring]) -> UInt32? {
+        if fields.count > 4 { return UInt32(fields[3]) }
+        guard let third = UInt32(fields[2]) else { return nil }
+        if fields.count == 4, third <= 100, let color = UInt32(fields[3]) { return color }
+        return third
     }
 }
 
@@ -152,7 +161,8 @@ public struct CatalogDanmakuAnime: Identifiable, Sendable, Hashable {
         let metadata = CatalogDanmakuMatcher.titleMetadata(title)
         self.id = id; self.title = title; self.type = type.isEmpty ? metadata.type ?? "" : type
         self.source = source.isEmpty ? metadata.source ?? "" : source
-        self.year = year ?? metadata.year; self.typeCode = typeCode; self.bangumiID = bangumiID
+        // Badge text such as "VIP" can arrive in the year slot; only a real year counts.
+            self.year = year.flatMap(CatalogDanmakuMatcher.parseYear) ?? metadata.year; self.typeCode = typeCode; self.bangumiID = bangumiID
     }
 }
 
@@ -173,7 +183,16 @@ public struct CatalogDanmakuEpisode: Identifiable, Sendable, Hashable {
     }
 }
 
-/// Prefer no track to a track from the wrong season or episode.
+/// How automatic danmaku lookup compares a requested title with catalog titles.
+/// `smart` ranks by edit distance; `precise` requires a strict Dice coefficient.
+public enum DanmakuTitleMatchingMode: String, CaseIterable, Identifiable, Sendable {
+    case smart
+    case precise
+
+    public var id: String { rawValue }
+}
+
+/// Prefer no track to a wrong one: exact titles win, otherwise a clear fuzzy winner.
 public enum CatalogDanmakuMatcher {
     /// A movie's single episode carries one of these names (`episode(name:seriesTitle:in:)`, `DanmakuMapping.track`);
     /// both places must use the same list, or a saved mapping misses the episode it was made for.
@@ -181,35 +200,162 @@ public enum CatalogDanmakuMatcher {
         "高清", "超清", "标清", "原画", "播放"]
 
     public static func anime(title: String, year: String? = nil, source: DanmakuProvider = .automatic,
+                             matchingMode: DanmakuTitleMatchingMode = .smart,
                              in results: [CatalogDanmakuAnime]) -> CatalogDanmakuAnime? {
-        let matches = animeCandidates(title: title, year: year, source: source, in: results)
+        let matches = animeCandidates(title: title, year: year, source: source, matchingMode: matchingMode, in: results)
         return matches.count == 1 ? matches.first : nil
     }
 
-    /// Exact work/season matches. Multiple platforms are kept separate by the resolver; duplicate
+    /// Exact work/season matches with a conservative spelling fallback. Multiple platforms are kept separate by the resolver; duplicate
     /// editions within one platform remain ambiguous. Unknown aggregators can expose a requested platform.
+    ///
+    /// A source may end a title with its year ("新聊斋2026") where the catalogs list the work without it, so when the title
+    /// as written finds nothing it is matched without the year too, and only with a work the catalog dates to that year.
     static func animeCandidates(title: String, year: String?, source: DanmakuProvider,
+                                matchingMode: DanmakuTitleMatchingMode = .smart,
                                 in results: [CatalogDanmakuAnime]) -> [CatalogDanmakuAnime] {
-        let metadata = titleMetadata(title), key = normalized(metadata.title), work = workKey(metadata.title)
+        let found = candidatesAsNamed(title: title, year: year, source: source, matchingMode: matchingMode, in: results)
+        guard found.isEmpty, let dated = trailingYear(title), (year.flatMap(parseYear) ?? dated.year) == dated.year else { return found }
+        return candidatesAsNamed(title: dated.title, year: dated.year, source: source, matchingMode: matchingMode,
+                                 in: results.filter { $0.year == dated.year })
+    }
+
+    /// A title that ends in a year ("新聊斋2026", "新聊斋（2026）"), apart from it, or nil. The year can be the title's own
+    /// ("请回答1988"), so the title is always tried whole first.
+    static func trailingYear(_ title: String) -> (title: String, year: String)? {
+        let text = withoutReleaseNotes(title)
+        guard let range = text.range(of: #"(?<![0-9])(?:[（(]\s*(?:19|20)[0-9]{2}\s*[）)]|(?:19|20)[0-9]{2})$"#, options: .regularExpression) else { return nil }
+        let base = text[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized(base).isEmpty else { return nil }
+        return (base, String(text[range].filter { $0.isASCII && $0.isNumber }))
+    }
+
+    /// What the search field starts with: the title without the year its source put after it ("新聊斋2026"), which the
+    /// services' own search finds nothing for (#10416). A year that isn't the work's ("请回答1988") is part of the title.
+    public static func searchTitle(_ title: String, year: String?, now: Date = Date()) -> String {
+        let text = withoutReleaseNotes(title)
+        guard let split = trailingYear(text), let number = Int(split.year) else { return text }
+        if let year, !year.isEmpty { return year.contains(split.year) ? split.title : text }
+        let current = Calendar(identifier: .gregorian).component(.year, from: now)
+        return (current - 1...current + 1).contains(number) ? split.title : text
+    }
+
+    private static func candidatesAsNamed(title: String, year: String?, source: DanmakuProvider, matchingMode: DanmakuTitleMatchingMode,
+                                          in results: [CatalogDanmakuAnime]) -> [CatalogDanmakuAnime] {
+        let metadata = titleMetadata(title), key = canonicalTitle(metadata.title) , requestedSeason = SeasonTitles.parse(metadata.title).season, work = workKey(metadata.title)
         guard !key.isEmpty else { return [] }
         let requestedYear = year.flatMap(parseYear) ?? metadata.year
         if let year = year.flatMap(parseYear), let titledYear = metadata.year, year != titledYear { return [] }
         var seen = Set<String>()
-        let found = results.filter { anime in
+        let eligible = results.filter { anime in
             let candidate = titleMetadata(anime.title)
-            guard sameWork(workKey(candidate.title), work),
-                  source == .automatic || anime.provider == source || anime.provider == .automatic,
+            guard source == .automatic || anime.provider == source || anime.provider == .automatic,
                   anime.year == nil || candidate.year == nil || anime.year == candidate.year,
                   requestedYear == nil || anime.year == nil || anime.year == requestedYear else { return false }
-            return seen.insert(anime.source + "|" + anime.id).inserted
+            return seen.insert(anime.source + "|" + anime.id + "|" + canonicalTitle(candidate.title) + "|" + (anime.year ?? "")).inserted
         }
-        // The same title spelled as written ("三体") outranks one only the same season ("三体 第一季").
-        let exact = found.filter { normalized(titleMetadata($0.title).title) == key }
-        let matches = exact.isEmpty ? found : exact
+        // Keep every exact edition so the caller can preserve ambiguity. Similarity is a fallback for minor title
+        // differences only, ranked independently within each source so matching catalogs do not compete.
+        let exact = uniqueEntries(eligible.filter { canonicalTitle(titleMetadata($0.title).title) == key })
+         let found = eligible.filter { sameWork(workKey(titleMetadata($0.title).title), work) }
+        let matches: [CatalogDanmakuAnime]
+        if !exact.isEmpty {
+          let spelled = exact.filter { normalized(titleMetadata($0.title).title) == normalized(metadata.title) }
+            matches = spelled.isEmpty ? exact : spelled
+        } else if !found.isEmpty {
+              matches = uniqueEntries(found)
+        } else {
+            let threshold = matchingMode == .precise ? 0.90 : 0.82
+            let bySource = Dictionary(grouping: eligible, by: \.source)
+            matches = bySource.keys.sorted().compactMap { catalog in
+                let ranked = uniqueRanked((bySource[catalog] ?? []).compactMap { anime -> (CatalogDanmakuAnime, Double)? in
+                    let candidate = titleMetadata(anime.title)
+                    // Only the first season may be named on one side alone; later seasons must agree.
+                    guard seasonsCompatible(requestedSeason, SeasonTitles.parse(candidate.title).season) else { return nil }
+                    // Numeric sequel markers are significant even when they are not season markers.
+                    guard numericTitleSignature(candidate.title) == numericTitleSignature(metadata.title) else { return nil }
+                    return (anime, titleSimilarity(key, canonicalTitle(candidate.title), matchingMode))
+                }.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0.id < $1.0.id })
+                guard let best = ranked.first, best.1 >= threshold,
+                      ranked.dropFirst().first.map({ best.1 - $0.1 >= 0.08 }) ?? true else { return nil }
+                if requestedYear == nil, Set(ranked.filter { $0.1 >= threshold }.map { $0.0.year }).count > 1 { return nil }
+                return best.0
+            }
+        }
         if requestedYear == nil, Set(matches.compactMap(\.year)).count > 1 { return [] }
         // A known exact year is stronger than an undated duplicate, but only for that platform.
         return matches.filter { anime in
             requestedYear == nil || anime.year != nil || !matches.contains { $0.source == anime.source && $0.year == requestedYear }
+        }
+    }
+
+    /// Normalized character edit similarity, bounded to titles long enough for a one-character typo to be useful.
+    /// This deliberately handles spelling differences, not translated aliases or semantic similarity.
+    /// Catalogs name the first season both ways, so "第一季" and no season marker
+    /// canonicalize to the same title. Later seasons keep their marker.
+    private static func canonicalTitle(_ title: String) -> String {
+        let parsed = SeasonTitles.parse(title)
+        return normalized(parsed.season == 1 ? parsed.core : title)
+    }
+
+    private static func seasonsCompatible(_ requested: Int?, _ candidate: Int?) -> Bool {
+        requested == candidate || (requested == nil && candidate == 1) || (requested == 1 && candidate == nil)
+    }
+
+    /// Collapse duplicate rows for one catalog entry, keeping rows whose years
+    /// disagree so the ambiguity checks above can still reject them.
+    private static func uniqueEntries(_ animes: [CatalogDanmakuAnime]) -> [CatalogDanmakuAnime] {
+        var seen = Set<String>()
+        return animes.filter { anime in seen.insert(anime.source + "|" + anime.id + "|" + (anime.year ?? "")).inserted }
+    }
+
+    /// Ranked rows are sorted best first, so the first row per entry is its best.
+    private static func uniqueRanked(_ ranked: [(CatalogDanmakuAnime, Double)]) -> [(CatalogDanmakuAnime, Double)] {
+        var seen = Set<String>()
+        return ranked.filter { entry in seen.insert(entry.0.source + "|" + entry.0.id + "|" + (entry.0.year ?? "")).inserted }
+    }
+
+    private static func titleSimilarity(_ left: String, _ right: String, _ mode: DanmakuTitleMatchingMode) -> Double {
+        if mode == .precise { return diceSimilarity(left, right) }
+        guard left.count <= 256, right.count <= 256 else { return 0 }
+        let a = Array(left), b = Array(right)
+        let length = max(a.count, b.count)
+        guard length >= 5, !a.isEmpty, !b.isEmpty else { return 0 }
+        var previous = Array(0...b.count)
+        for (i, character) in a.enumerated() {
+            var current = [i + 1] + Array(repeating: 0, count: b.count)
+            for (j, other) in b.enumerated() {
+                current[j + 1] = min(current[j] + 1, previous[j + 1] + 1, previous[j] + (character == other ? 0 : 1))
+            }
+            previous = current
+        }
+        return 1 - Double(previous[b.count]) / Double(length)
+    }
+
+        /// Dice coefficient over character bigrams, counted with multiplicity so
+        /// repeated bigrams cannot inflate the score.
+        private static func diceSimilarity(_ left: String, _ right: String) -> Double {
+            let a = Array(left), b = Array(right)
+            guard a.count >= 5, b.count >= 5 else { return 0 }
+            var bigrams: [String: Int] = [:]
+            for index in 0..<(a.count - 1) { bigrams[String(a[index...index + 1]), default: 0] += 1 }
+                var shared = 0
+            for index in 0..<(b.count - 1) {
+                let bigram = String(b[index...index + 1])
+                if let count = bigrams[bigram], count > 0 { bigrams[bigram] = count - 1; shared += 1 }
+            }
+        return 2 * Double(shared) / Double(a.count + b.count - 2)
+        }
+
+    private static func numericTitleSignature(_ title: String) -> [String] {
+        let parsed = SeasonTitles.parse(title); let title = parsed.season == 1 ? parsed.core : title
+        let simplified = title.applyingTransform(StringTransform("Traditional-Simplified"), reverse: false) ?? title
+        let core = simplified.folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        let pattern = #"[0-9零〇一二三四五六七八九十百千万两壹贰叁肆伍陆柒捌玖拾佰仟]+|(?<![a-z])[ivxlcdm]+(?![a-z])|[\u2160-\u217f]+"#
+        guard let expression = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return expression.matches(in: core, range: NSRange(core.startIndex..., in: core)).compactMap { match in
+            guard let range = Range(match.range, in: core) else { return nil }
+            return String(core[range])
         }
     }
 
@@ -224,11 +370,13 @@ public enum CatalogDanmakuMatcher {
         guard !isExtra(name) else { return nil }
         let candidates = episodes.filter { !isExtra($0.title) && (source == .automatic || $0.provider == source) }
         if let number = explicitEpisodeNumber(name) {
-            let explicit = candidates.filter { explicitEpisodeNumber($0.title) == number }
+            // A variety show's other cuts of an episode share its number too (#8726): never one's comments on another.
+            let cut = episodeCut(name)
+            let explicit = candidates.filter { explicitEpisodeNumber($0.title) == number && episodeCut($0.title) == cut }
             // A split episode's parts share its number: the part the name gives picks one ("第1期上", #1532).
             let part = episodeQualifier(name)
             let parts = explicit.count > 1 ? explicit.filter { episodeQualifier($0.title) == part } : explicit
-            if !explicit.isEmpty { return parts.count == 1 ? parts.first : nil }
+            if !explicit.isEmpty || !cut.isEmpty { return parts.count == 1 ? parts.first : nil }
             let metadata = candidates.filter {
                 explicitEpisodeNumber($0.title) == nil && $0.episodeNumber == number && isUnnamedMain($0.title, seriesTitle: seriesTitle)
             }
@@ -252,6 +400,14 @@ public enum CatalogDanmakuMatcher {
         return parts.first { title.range(of: $0.pattern, options: .regularExpression) != nil }?.part ?? ""
     }
 
+    /// Another cut of a variety show's episode ("第1期纯享版", "第1期加更"), whose comments fit no other cut, or "" for the
+    /// episode itself. A series' "第30集（加更）" is episode 30 released early, not another cut.
+    static func episodeCut(_ title: String) -> String {
+        guard title.range(of: "第\\s*[0-9零〇一二两三四五六七八九十百]+\\s*[集话話回]", options: .regularExpression) == nil else { return "" }
+        return [("纯享", ["纯享", "純享"]), ("加更", ["加更"]), ("未播", ["未播"]), ("衍生", ["衍生"])]
+            .first { $0.1.contains(where: title.contains) }?.0 ?? ""
+    }
+
     static func isExtra(_ title: String) -> Bool {
         let key = normalized(title)
         let words = ["预告", "预览", "先导", "花絮", "彩蛋", "番外", "特典", "特别篇", "特别节目", "精华", "片段", "剪辑", "幕后", "采访", "访谈", "探班", "官宣", "阵容", "海报", "概念片", "宣传", "预热", "首映礼", "发布会"]
@@ -260,7 +416,7 @@ public enum CatalogDanmakuMatcher {
             || title.range(of: #"(?i)(?:^|[\s【\[])SP\s*\d"#, options: .regularExpression) != nil
     }
 
-    static func explicitEpisodeNumber(_ title: String) -> Int? {
+    public static func explicitEpisodeNumber(_ title: String) -> Int? {
         guard !isExtra(title) else { return nil }
         // Service titles often prefix the platform and work name: 【qq】 三体 第1集 …
         let pattern = #"第\s*([0-9]{1,4}|[零〇一二两三四五六七八九十百]+)\s*[集话話回期]"#
@@ -367,7 +523,11 @@ public enum CatalogDanmakuMatcher {
                         // A bare E/EP marker gives the episode without guessing a season; S##E## stays
                         // unsupported (a season number would risk matching the wrong episode). The bounds
                         // keep sizes, years and source tags ("5.1GB", "2026", "谷YU2026") from matching.
-                        #"(?<![a-z0-9])(?:ep(?:isode)?[. ]?|e)([0-9]{1,4})(?![0-9])"#] {
+                        #"(?<![a-z0-9])(?:ep(?:isode)?[. ]?|e)([0-9]{1,4})(?![0-9])"#,
+                        // The same file with no marker at all: "[1.5GB]1-4K.mp4" (#8588). Only a number with nothing
+                        // but the file's extension or picture size after it. Others may be no episode: a date (10.12第1期),
+                        // a title (12 Monkeys), channels (5.1), a picture size (720) or a frame rate (60 fps).
+                        #"^\[[0-9.]+ ?[kmgt]i?b?\] ?(?!(?:480|540|576|720)\.)([0-9]{1,3})(?:\.(?:mp4|mkv|mp3|m2ts|ts|mov|avi|flv|wmv|rmvb|m4v|webm|iso|strm)|[-_. ]+(?:[48]k|(?:480|720|1080|2160)[pi]))(?![a-z0-9])"#] {
             if let expression = try? NSRegularExpression(pattern: pattern),
                let match = expression.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
                let range = Range(match.range(at: 1), in: value), let number = Int(value[range]), number > 0 { return number }
@@ -466,6 +626,14 @@ public struct CatalogDanmakuClient: Sendable {
         }
     }
 
+    /// A search typed by hand: a title that ends in a year and finds nothing is looked up without it (#9590).
+    public func search(typed keyword: String, source: DanmakuProvider = .automatic) async throws -> [CatalogDanmakuAnime] {
+        let found = try await search(keyword, source: source)
+        guard found.isEmpty, let dated = CatalogDanmakuMatcher.trailingYear(keyword) else { return found }
+        try Task.checkCancellation()
+        return try await search(dated.title, source: source)
+    }
+
     public func episodes(_ anime: CatalogDanmakuAnime) async throws -> [CatalogDanmakuEpisode] {
         guard let animeID = Self.identifier(anime.id) else { throw unsupported() }
         let root = try object(try await request("bangumi/" + animeID))
@@ -542,7 +710,7 @@ public struct CatalogDanmakuClient: Sendable {
             try Self.checkLimit(data)
             return data
         }
-        let (bytes, response) = try await URLSession.shared.bytes(for: request, delegate: request.value(forHTTPHeaderField: "X-AppId") == nil ? nil : DandanplayRedirectPolicy.shared)
+        let (bytes, response) = try await URLSession.shared.httpBytes(for: request, delegate: request.value(forHTTPHeaderField: "X-AppId") == nil ? nil : DandanplayRedirectPolicy.shared)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             if status == 429 { throw DandanplayLimitReached() }

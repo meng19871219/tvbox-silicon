@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { inspect } from 'node:util';
 import { request, setProxy } from './agents.mjs';
+import { openPanel, closePanel } from './panel.mjs';
 import { Operations } from './operations.mjs';
 
 const [controlFile, relistenFile] = process.argv.slice(2);
@@ -185,19 +186,21 @@ async function makeRoom(slot) {
         await new Promise(resolve => setTimeout(resolve, 250));
     }
 }
-async function start({ bundle, api, profile }, slot) {
+async function start({ bundle, api, profile, settings }, slot) {
     if (!wanted(slot)) throw new Error('The source operation was cancelled');
     fs.mkdirSync(profile, { recursive: true });
     // The bundle's settings sit beside it (index.js -> index.config.js); without them it starts with none.
-    let configFile;
-    try {
+    // The app downloads them as it does the bundle (PluginDownloads.settings); without its copy they are asked for here.
+    let configFile = settings || undefined, settingsFailed = false;
+    if (!configFile) try {
         const response = await request(api.replace(/\.js(?=$|[?#])/, '.config.js'), { timeout: 20_000 });
         const text = response.status === 200 ? response.text : '';
+        settingsFailed = !text && response.status !== 404;
         if (text) {
             configFile = bundle.replace(/\.js$/, '.config.js');
             fs.writeFileSync(configFile, text);
         }
-    } catch (error) { log('CATPAW_CONFIG', error.message); }
+    } catch (error) { settingsFailed = true; log('CATPAW_CONFIG', error.message); }
     if (!wanted(slot)) throw new Error('The source operation was cancelled');
     await makeRoom(slot);
     if (!wanted(slot)) throw new Error('The source operation was cancelled');
@@ -210,7 +213,7 @@ async function start({ bundle, api, profile }, slot) {
     // `calls`: the app's calls under way; `busy`: requests the bundle's server is answering, such as a video playing
     // through its proxy (worker.mjs).
     const instance = {
-        worker, bundle, slot, port: 0, ports: [], started: new Set(), exited: false, failure: null, startedAt: Date.now(),
+        worker, bundle, profile, slot, settingsFailed, port: 0, ports: [], started: new Set(), exited: false, failure: null, startedAt: Date.now(),
         calls: 0, busy: false, usedAt: Date.now(), requests: new Map(),
         // What the bundle read through `ENV` without a value, and the sign-ins it renewed: reported with the next answer.
         driveRequests: new Set(), driveUpdates: {},
@@ -492,6 +495,28 @@ async function restartBehind(address, olderThan) {
     return false;
 }
 
+// The app has left the screen (BackgroundMemory): every bundle with no call under way and nothing playing through its
+// server is ended, and its next call starts it again. Each worker is an isolate with a heap of its own, up to an eighth of
+// the device's memory, and on devices of 5 GB or more any number of them stay up after a Global Search; a suspended app
+// hears no memory warning, and iOS ends the largest suspended apps first (d86271715134). Answers how many were ended.
+async function trimIdle() {
+    const idle = [...running].filter(instance => !instance.calls && !instance.busy);
+    for (const instance of idle) {
+        running.delete(instance);
+        if (bundles.get(instance.bundle) === instance.slot.pending) bundles.delete(instance.bundle);
+        log('CATPAW_IDLE_END', instance.bundle);
+    }
+    await Promise.all(idle.map(instance => instance.worker.terminate()));
+    return idle.length;
+}
+
+async function end(instance) {
+    running.delete(instance);
+    if (bundles.get(instance.bundle) === instance.slot.pending) bundles.delete(instance.bundle);
+    log('CATPAW_IDLE_END', instance.bundle);
+    await instance.worker.terminate();
+}
+
 const control = http.createServer(async (req, res) => {
     const reply = body => {
         if (res.destroyed || res.writableEnded) return;
@@ -510,8 +535,16 @@ const control = http.createServer(async (req, res) => {
             reply(operations.status(input.operationId, input.sourceOperation === 'cancel'));
             return;
         }
+        if (input.openPanel) {
+            const result = await openPanel(input, running);
+            if (res.destroyed) closePanel(input.openPanel);
+            reply({ result });
+            return;
+        }
+        if (input.closePanel) { closePanel(input.closePanel); reply({ result: true }); return; }
         if (input.relocate) { reply({ result: await relocate(String(input.relocate)) }); return; }
         if (input.restartBehind) { reply({ result: await restartBehind(String(input.restartBehind), Number(input.olderThan) || 0) }); return; }
+        if (input.trim) { reply({ result: await trimIdle() }); return; }
         operation = operations.begin(input.operationId);
         if (res.destroyed) operation.controller.abort();
         operation.controller.signal.throwIfAborted();
@@ -538,6 +571,7 @@ const control = http.createServer(async (req, res) => {
         }
         instance.calls++;
         instance.usedAt = Date.now();
+        let failed = false;
         try {
             await waitForRebind(instance);
             await shareAccounts(instance, input.cloudAccounts, input.profile, operation).catch(error => log('CATPAW_ACCOUNT', error?.stack || String(error)));
@@ -548,10 +582,16 @@ const control = http.createServer(async (req, res) => {
             if (Object.keys(instance.driveUpdates).length) answer.driveUpdates = { ...instance.driveUpdates };
             instance.driveRequests = new Set(); instance.driveUpdates = {};
             reply(answer);
+        } catch (error) {
+            // The bundle runs without the settings that couldn't be had when it started: its next call starts it again,
+            // or its sources would keep failing until the app quit.
+            failed = error.status === 500;
+            throw error;
         } finally {
             await Promise.all(operation.handlers);
             instance.calls--;
             instance.usedAt = Date.now();
+            if (failed && instance.settingsFailed && !instance.calls && !instance.busy) await end(instance);
         }
     } catch (error) {
         log(error?.stack || String(error));

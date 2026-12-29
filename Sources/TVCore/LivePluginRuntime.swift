@@ -133,12 +133,122 @@ public actor LivePluginRuntime {
     }
 }
 
+/// A live plugin's `Host.storage`: short values in the app's preferences, as before, and long ones in a file of their own.
+/// tvOS stops an app whose preferences pass about 1 MB in all, and some plugins keep a whole channel list there (an
+/// M3U of over 1 MB): saving it stopped the Apple TV app as Live TV listed that plugin's channels, and since the
+/// preferences stayed that big, every launch after it at the app's first save of anything (#8059, #8064).
+public struct LivePluginStorage {
+    static let prefix = "livePluginStorage."
+    /// The longest value kept in the preferences, and the most one plugin keeps there in all.
+    static let valueLimit = 2 * 1024
+    static let totalLimit = 16 * 1024
+    let defaults: UserDefaults
+    let key: String
+    /// The plugin's own folder for long values, one file per name.
+    let folder: URL
+
+    init(id: String, defaults: UserDefaults = .standard, folder: URL? = nil) {
+        self.defaults = defaults
+        key = Self.prefix + id
+        self.folder = folder ?? LivePlugins.shared.folder.deletingLastPathComponent()
+            .appending(path: "LivePluginStorage", directoryHint: .isDirectory).appending(path: id, directoryHint: .isDirectory)
+    }
+
+    func get(_ name: String) -> String? {
+        if let value = defaults.dictionary(forKey: key)?[name] as? String { return value }
+        return try? String(contentsOf: file(name), encoding: .utf8)
+    }
+
+    /// Nil removes it.
+    func set(_ name: String, _ value: String?) {
+        var stored = defaults.dictionary(forKey: key) ?? [:]
+        let before = stored.count
+        stored.removeValue(forKey: name)
+        try? FileManager.default.removeItem(at: file(name))
+        if let value {
+            if value.utf8.count <= Self.valueLimit, Self.size(stored) + name.utf8.count + value.utf8.count <= Self.totalLimit {
+                stored[name] = value
+            } else {
+                write(value, name)
+            }
+        }
+        // Not written when the value went to a file and nothing changed here.
+        guard stored.count != before || stored[name] != nil else { return }
+        if stored.isEmpty { defaults.removeObject(forKey: key) } else { defaults.set(stored, forKey: key) }
+    }
+
+    /// At launch, before anything saves a preference: moves the long values earlier versions kept in the preferences to
+    /// their files. On an Apple TV whose preferences are already too big, saving any value is refused and stops the app,
+    /// so each plugin's entry is removed first, the biggest first, and only then its short values saved again. The
+    /// system may still refuse saves until it has written the smaller preferences, which can cost one more stop; the
+    /// launch after it starts normally (#8059, #8064).
+    public static func moveLongValuesAtLaunch() {
+        moveLongValues(in: .standard)
+    }
+
+    /// Which preferences are the biggest, for the diagnostic log, once they pass half of what tvOS allows: the report of
+    /// an Apple TV stopped for them (06942bea9d2e) says only that they were too big. Names and sizes, never values.
+    public static func recordLargePreferences(in defaults: UserDefaults = .standard, domain: String? = Bundle.main.bundleIdentifier) {
+        guard let domain, let note = largePreferences(defaults.persistentDomain(forName: domain) ?? [:]) else { return }
+        Diagnostics.shared.record(.warning, "preferences", note)
+    }
+
+    static func largePreferences(_ values: [String: Any], over limit: Int = 512 * 1024) -> String? {
+        let sizes = values.map { key, value in
+            (key: key, size: (try? PropertyListSerialization.data(fromPropertyList: [key: value], format: .binary, options: 0).count) ?? 0)
+        }
+        let total = sizes.reduce(0) { $0 + $1.size }
+        guard total > limit else { return nil }
+        let biggest = sizes.sorted { $0.size > $1.size }.prefix(8).map { "\(Diagnostics.redact(String($0.key.prefix(48))))=\($0.size)" }
+        return "\(total) bytes in all; " + biggest.joined(separator: " ")
+    }
+
+    static func moveLongValues(in defaults: UserDefaults, folder: ((String) -> URL)? = nil) {
+        var changed: [(key: String, kept: [String: Any], size: Int)] = [], bytes = 0
+        for (key, value) in defaults.dictionaryRepresentation() where key.hasPrefix(prefix) {
+            guard let stored = value as? [String: Any] else { continue }
+            let id = String(key.dropFirst(prefix.count))
+            let storage = LivePluginStorage(id: id, defaults: defaults, folder: folder?(id))
+            var kept = stored
+            for (name, value) in stored {
+                guard let text = value as? String, text.utf8.count > valueLimit else { continue }
+                storage.write(text, name)
+                kept.removeValue(forKey: name)
+                bytes += text.utf8.count
+            }
+            guard kept.count != stored.count else { continue }
+            changed.append((key, kept, size(stored)))
+        }
+        guard !changed.isEmpty else { return }
+        for entry in changed.sorted(by: { $0.size > $1.size }) { defaults.removeObject(forKey: entry.key) }
+        for entry in changed where !entry.kept.isEmpty { defaults.set(entry.kept, forKey: entry.key) }
+        Diagnostics.shared.record(.warning, "plugins", "moved \(bytes) bytes of plugin storage out of the preferences")
+    }
+
+    fileprivate func write(_ value: String, _ name: String) {
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(value.utf8).write(to: file(name), options: .atomic)
+        } catch {
+            Diagnostics.shared.record(.warning, "plugins", "\(key) \(value.utf8.count) bytes not saved: \(error.localizedDescription)")
+        }
+    }
+
+    private func file(_ name: String) -> URL {
+        folder.appending(path: SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined())
+    }
+
+    private static func size(_ stored: [String: Any]) -> Int {
+        stored.reduce(0) { $0 + $1.key.utf8.count + (($1.value as? String)?.utf8.count ?? 0) }
+    }
+}
+
 /// One plugin's JavaScript context. Everything that touches it runs on `queue`.
 final class LoadedLivePlugin: @unchecked Sendable {
     let id: String
     private let queue: DispatchQueue
     private let context: JSContext
-    private let storageKey: String
+    private let storage: LivePluginStorage
     private var calls: [Int: CheckedContinuation<JSONValue, Error>] = [:]
     private var nextCall = 1
     private var closed = false
@@ -150,10 +260,13 @@ final class LoadedLivePlugin: @unchecked Sendable {
     /// `Host.ws` sockets the plugin has open, by session ID. Touched on `queue`.
     private var sockets: [String: URLSessionWebSocketTask] = [:]
 
-    init(id: String, folder: URL) throws {
+    private let inspecting: Bool
+
+    init(id: String, folder: URL, inspecting: Bool = false) throws {
+        self.inspecting = inspecting
         self.id = id
         queue = DispatchQueue(label: "tvbox.liveplugin.\(id)")
-        storageKey = "livePluginStorage." + id
+        storage = LivePluginStorage(id: id)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -172,8 +285,11 @@ final class LoadedLivePlugin: @unchecked Sendable {
         var failure: Error?
         queue.sync {
             context.name = "LivePlugin \(id)"
-            context.exceptionHandler = { [id] _, exception in
-                Diagnostics.shared.record(.warning, "plugins", "\(id) uncaught \(exception?.toString() ?? "-")")
+            // Inspection needs the default handler, which leaves the thrown exception on the context.
+            if !inspecting {
+                context.exceptionHandler = { [id] _, exception in
+                    Diagnostics.shared.record(.warning, "plugins", "\(id) uncaught \(exception?.toString() ?? "-")")
+                }
             }
             install()
             context.evaluateScript(Self.prelude, withSourceURL: URL(string: "yingxia://host.js"))
@@ -203,9 +319,15 @@ final class LoadedLivePlugin: @unchecked Sendable {
             pending.values.forEach { $0.resume(throwing: CancellationError()) }
             sockets.values.forEach { $0.cancel(with: .goingAway, reason: nil) }
             sockets = [:]
+            // Not invalidated here: a request the script asked for just before may still be on its way to the session,
+            // and a task made in an invalidated one raises an exception that ends the app.
+            network.getAllTasks { $0.forEach { $0.cancel() } }
         }
-        network.invalidateAndCancel()
     }
+
+    deinit { network.invalidateAndCancel() }
+
+    private var isClosed: Bool { queue.sync { closed } }
 
     func has(_ method: String) -> Bool {
         queue.sync { context.evaluateScript("typeof LiveParsePlugin[\(Self.literal(method))] === 'function'")?.toBool() ?? false }
@@ -266,6 +388,7 @@ final class LoadedLivePlugin: @unchecked Sendable {
 
         let async: @convention(block) (String, String, Int) -> Void = { [weak self] name, json, ticket in
             guard let self else { return }
+            guard !self.inspecting else { return }
             let args = (try? JSONDecoder().decode(JSONValue.self, from: Data(json.utf8)))?.array ?? []
             Task { [self] in
                 let result: (Bool, String)
@@ -302,18 +425,17 @@ final class LoadedLivePlugin: @unchecked Sendable {
             guard let data = Data(base64Encoded: Self.padded(text)), let decoded = String(data: data, encoding: .utf8) else { return encode(.string("")) }
             return encode(.string(decoded))
         case "storageGet":
-            let stored = UserDefaults.standard.dictionary(forKey: storageKey)?[string(0)] as? String
-            return encode(stored.map(JSONValue.string) ?? .null)
+            return encode(storage.get(string(0)).map(JSONValue.string) ?? .null)
         case "storageSet":
-            var stored = UserDefaults.standard.dictionary(forKey: storageKey) ?? [:]
-            if args.count > 1, case .null = args[1] { stored.removeValue(forKey: string(0)) } else { stored[string(0)] = string(1) }
-            UserDefaults.standard.set(stored, forKey: storageKey)
+            guard !inspecting else { return "null" }
+            if args.count > 1, case .null = args[1] { storage.set(string(0), nil) } else { storage.set(string(0), string(1)) }
             return "null"
         case "cookieHeader":
             // Only the plugin's own platform.
             let asked = string(0)
             return encode(.string(asked.isEmpty || asked == id ? cookie() : ""))
         case "seedCookies":
+            guard !inspecting else { return "null" }
             // [transaction, {name: value}, {domain}]
             guard args.count > 1, let values = args[1].object else { return encode(.object(["ok": .bool(false)])) }
             let domain = args.count > 2 ? args[2].object?["domain"]?.string ?? "" : ""
@@ -333,7 +455,7 @@ final class LoadedLivePlugin: @unchecked Sendable {
         }
     }
 
-    private func asyncCall(_ name: String, _ args: [JSONValue]) async throws -> String {
+    func asyncCall(_ name: String, _ args: [JSONValue]) async throws -> String {
         switch name {
         case "http":
             guard let options = args.first?.object else { throw LivePluginError(code: "INVALID_ARGS", message: "request options") }
@@ -366,6 +488,7 @@ final class LoadedLivePlugin: @unchecked Sendable {
         guard let url = options["url"]?.string.flatMap(URL.init(string:)), url.scheme?.lowercased() == "wss" else {
             throw LivePluginError(code: "INVALID_ARGS", message: "socket url")
         }
+        guard !isClosed else { throw CancellationError() }
         guard queue.sync(execute: { sockets.count }) < 4 else { throw LivePluginError(code: "UNSUPPORTED", message: "too many sockets") }
         var request = URLRequest(url: url)
         for (key, value) in options["headers"]?.object ?? [:] where key.lowercased() != "cookie" {
@@ -482,6 +605,7 @@ final class LoadedLivePlugin: @unchecked Sendable {
         var data = Data(), response = URLResponse()
         var hops = 0
         while true {
+            guard !isClosed else { throw CancellationError() }
             if let transaction {
                 // The plugin's own Cookie header, with the jar's cookies over it.
                 let key = request.allHTTPHeaderFields?.keys.first { $0.lowercased() == "cookie" }
@@ -769,6 +893,20 @@ public enum LivePluginAccounts {
     static let service = "com.tvbox.yingxia.live-plugin-cookies"
     nonisolated(unsafe) private static var cache: [String: String] = [:]
     private static let lock = NSLock()
+    nonisolated(unsafe) private static var revisions: [String: UInt64] = [:]
+
+    /// An opaque, process-local generation for sign-in observations, never a credential or its hash.
+    public static func revision(_ id: String) -> UInt64 { lock.withLock { revisions[id, default: 0] } }
+
+    static func invalidate(_ id: String) {
+        lock.withLock { revisions[id, default: 0] &+= 1 }
+    }
+
+    /// Missing only when both Keychain items are absent, not when reading either failed.
+    static func confirmedMissing(_ id: String) -> Bool {
+        Keychain.copyMatching(base(id) as CFDictionary, nil) == errSecItemNotFound
+            && LivePluginTokens.confirmedMissing(id) && !isSignedIn(id)
+    }
 
     public static func cookie(_ id: String) -> String {
         if let cached = lock.withLock({ cache[id] }) { return cached }
@@ -794,6 +932,7 @@ public enum LivePluginAccounts {
     }
 
     public static func setCookie(_ id: String, _ cookie: String?) {
+        invalidate(id)
         let value = cookie?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         Keychain.delete(base(id) as CFDictionary)
         if !value.isEmpty {
@@ -804,6 +943,7 @@ public enum LivePluginAccounts {
             if status != errSecSuccess { Diagnostics.shared.record(.warning, "plugins", "keychain save failed status=\(status)") }
         }
         lock.withLock { cache[id] = value }
+        invalidate(id)
         NotificationCenter.default.post(name: changed, object: id)
     }
 
@@ -832,7 +972,12 @@ public enum LivePluginTokens {
         return value
     }
 
+    static func confirmedMissing(_ id: String) -> Bool {
+        Keychain.copyMatching(base(id) as CFDictionary, nil) == errSecItemNotFound
+    }
+
     static func set(_ id: String, _ credential: [String: JSONValue]?, notify: Bool = true) {
+        LivePluginAccounts.invalidate(id)
         Keychain.delete(base(id) as CFDictionary)
         if let credential, let data = try? JSONEncoder().encode(JSONValue.object(credential)) {
             var item = base(id)
@@ -842,6 +987,7 @@ public enum LivePluginTokens {
             if status != errSecSuccess { Diagnostics.shared.record(.warning, "plugins", "keychain save failed status=\(status)") }
         }
         lock.withLock { cache[id] = .some(credential) }
+        LivePluginAccounts.invalidate(id)
         if notify { NotificationCenter.default.post(name: LivePluginAccounts.changed, object: id) }
     }
 
@@ -874,13 +1020,24 @@ public struct LivePluginLoginFlow: Sendable {
 
     /// The `Cookie` header of the platform's cookies, once they show a sign-in.
     public func header(from cookies: [HTTPCookie]) -> String? {
-        let own = cookies.filter { cookie in
-            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            return domains.contains { domain == $0 || domain.hasSuffix("." + $0) || $0.hasSuffix("." + domain) }
-        }
+        let own = own(cookies)
         guard signals.isEmpty ? !own.isEmpty : own.contains(where: { signals.contains($0.name) && !$0.value.isEmpty }) else { return nil }
         var seen = Set<String>()
         return own.filter { seen.insert($0.name).inserted }.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    /// The cookies that tell a sign-in, with their values: the same while nobody has signed in on the page, whatever else
+    /// the page keeps setting. All of the platform's cookies when the plugin names none.
+    public func signature(of cookies: [HTTPCookie]) -> String {
+        own(cookies).filter { signals.isEmpty || signals.contains($0.name) }
+            .map { "\($0.domain)|\($0.path)|\($0.name)=\($0.value)" }.sorted().joined(separator: "\n")
+    }
+
+    private func own(_ cookies: [HTTPCookie]) -> [HTTPCookie] {
+        cookies.filter { cookie in
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return domains.contains { domain == $0 || domain.hasSuffix("." + $0) || $0.hasSuffix("." + domain) }
+        }
     }
 }
 
@@ -901,6 +1058,35 @@ extension LivePlugins {
         return await signsInByDeviceCode(id)
     }
 
+    /// A user-requested list status. Unknown/auth/network errors do not become proof of expiration.
+    /// This leaves the sign-in flow's existing validation policy untouched.
+    public func checkSignInEvidence(_ id: String) async -> LivePluginSignInEvidence {
+        let revision = LivePluginAccounts.revision(id)
+        let result: LivePluginSignInEvidence
+        if LivePluginAccounts.confirmedMissing(id) {
+            result = .missing
+        } else if LivePluginAccounts.isSignedIn(id), await LivePluginRuntime.shared.has(id, "validateCredential") {
+            do {
+                let reply = try await LivePluginRuntime.shared.call(id, "validateCredential", ["credentialAvailable": .bool(true)], timeout: 20)
+                result = LivePluginSignInEvidence.interpret(reply.object ?? [:])
+            } catch { result = .unknown }
+        } else {
+            result = .unknown
+        }
+        guard !Task.isCancelled, LivePluginAccounts.revision(id) == revision else { return .unknown }
+        return result
+    }
+
+    /// Saves a new sign-in's cookie, unless the plugin says it doesn't sign in: then the one before it stays. A plugin that
+    /// can't tell keeps it.
+    public func keepSignIn(_ id: String, cookie: String) async -> Bool {
+        let before = LivePluginAccounts.cookie(id)
+        LivePluginAccounts.setCookie(id, cookie)
+        guard await checkSignIn(id) == false else { return true }
+        LivePluginAccounts.setCookie(id, before.isEmpty ? nil : before)
+        return false
+    }
+
     /// Asks the plugin whether the saved cookie still signs in (`validateCredential`); nil when it can't tell.
     public func checkSignIn(_ id: String) async -> Bool? {
         guard LivePluginAccounts.isSignedIn(id), await LivePluginRuntime.shared.has(id, "validateCredential") else { return nil }
@@ -918,5 +1104,27 @@ extension LivePlugins {
         } catch let error as LivePluginError where error.code == "AUTH_REQUIRED" || error.code == "AUTH_EXPIRED" {
             return false
         } catch { return nil }
+    }
+}
+
+/// What a deliberate check actually established. The presence of a credential is not validation.
+public enum LivePluginSignInEvidence: Equatable, Sendable {
+    case missing, valid, expired, unknown
+
+    static func interpret(_ object: [String: JSONValue]) -> Self {
+        // Generic `ok` can merely mean the request succeeded. Only accept sign-in-specific flags or known states.
+        var answers: [Self] = []
+        for key in ["valid", "isValid", "loggedIn", "isLoggedIn"] {
+            if case .bool(let valid)? = object[key] { answers.append(valid ? .valid : .expired) }
+        }
+        for key in ["state", "status"] {
+            switch object[key]?.string?.lowercased() {
+            case "valid", "logged_in", "active": answers.append(.valid)
+            case "expired", "invalid", "missing": answers.append(.expired)
+            default: break
+            }
+        }
+        guard let first = answers.first, answers.allSatisfy({ $0 == first }) else { return .unknown }
+        return first
     }
 }

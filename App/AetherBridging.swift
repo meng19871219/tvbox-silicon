@@ -42,7 +42,7 @@ public typealias AetherHostView = NSView
     var onEvent: ((String, String) -> Void)? { get set }
 
     /// Plays `source` from `start` seconds. `name` is the file's name (its extension names the container).
-    /// Options: "matchContent" (Bool, Apple TV: the TV switches to the video's frame rate and range).
+    /// Options: "matchContent" (Bool, Apple TV: the TV switches to the video's frame rate and range), "binaural" (Bool).
     func start(_ source: AetherByteSource, name: String, start: Double, options: [String: Any])
     func stop()
     func play()
@@ -82,12 +82,26 @@ public typealias AetherHostView = NSView
     /// Seconds the sound comes later (negative: earlier), up to two either way. A change re-anchors playback where it
     /// is, so set it once a change is settled rather than on every step.
     @objc optional func setAudioDelay(_ seconds: Double)
+    /// Surround sound as binaural stereo for headphones, or as it is (`HeadphoneSurround`; the "binaural" option sets it
+    /// for the load). A change rebuilds playback where it is, playing or paused.
+    @objc optional func setBinaural(_ on: Bool)
     /// The file's text subtitle lines that show between two times of its own clock (before any delay), each a
     /// dictionary: "start", "end" (Double seconds), "text" (String). Picture subtitles are left out.
     @objc optional func subtitleLines(from start: Double, to end: Double) -> [[String: Any]]
 
     // Optional: Picture in Picture (12-17). The window shows the engine's own picture, which the app's layer hasn't got.
     // "pictureInPicture" events say when it changes (the load made it, or the route changed).
+
+    // Optional: a YXAether built before #7119 plays only files, and an HLS stream picked for AetherEngine plays in mpv.
+
+    /// Plays the HLS stream at `url` from `start` seconds, read by the engine itself: an address on this device's
+    /// loopback (`HLSProxy`, the repackager's, a download's), which sends the source's headers itself. Options as `start`'s.
+    @objc optional func startStream(_ url: URL, start: Double, options: [String: Any])
+
+    /// The picture's gravity by raw value (`AVLayerVideoGravity`): "resize" stretches it to the view, which is how a
+    /// chosen aspect ratio (16:9, 4:3) and Stretch reach the engine; `setFills` alone turned both into fitting (#7275).
+    /// Optional: a YXAether built before this has none, and the app falls back to `setFills`.
+    @objc optional func setGravity(_ gravity: String)
 
     /// AVPlayer's layer (an `AVPlayerLayer`) on the engine's AVPlayer routes, or its `AVSampleBufferDisplayLayer` on the
     /// software route; nil before the load has one.

@@ -75,3 +75,40 @@ private let profileJSON = #"""
     // A work this app doesn't know has no title, so the shelf leaves it out.
     #expect(list.works[1].title == nil)
 }
+
+// A title's page: the notes people wrote on it (yingxia-accounts GET /v1/works/<work>/notes).
+@Test func titleNotesDecodeAPageWithItsNext() throws {
+    let page = try JSONDecoder().decode(Audience.Notes.self, from: Data(#"""
+    {"work":"movie:603","count":31,"notes":[
+     {"id":"UoeWA8G3jc","note":"Still the best.","created":1796999389,"updated":1797000000,
+      "person":{"id":"f0077cf2a1ef34b2ecff1f14","name":"Kusu","avatar":"https://example.com/a.jpg?v=1","tier":"core"}},
+     {"id":"F2SB28iFzx","note":"还不错","created":1796951574,"person":{"id":null,"name":"","avatar":null,"tier":"member"}}],
+    "next":30}
+    """#.utf8))
+    #expect(page.work == "movie:603" && page.count == 31 && page.next == 30 && page.notes.count == 2)
+    #expect(page.notes[0].person.isCore && page.notes[0].updated == 1_797_000_000 && page.notes[0].person.id == "f0077cf2a1ef34b2ecff1f14")
+    // No profile to open, no updated time, no name: still a note, under the stand-in name.
+    #expect(page.notes[1].person.id == nil && page.notes[1].updated == nil && page.notes[1].person.shownName == L10n.text("Yingxia Viewer"))
+    let last = try JSONDecoder().decode(Audience.Notes.self, from: Data(#"{"work":"tv:1399","count":0,"notes":[],"next":null}"#.utf8))
+    #expect(last.next == nil && last.notes.isEmpty)
+}
+
+@Test func aStackTurnsThroughEveryoneThreeAtATime() {
+    // Three or fewer stay as they are; the newest three show first, the newest in front.
+    #expect(Audience.Summary.shown(of: 0, turn: 3) == [])
+    #expect(Audience.Summary.shown(of: 2, turn: 5) == [0, 1])
+    #expect(Audience.Summary.shown(of: 3, turn: 5) == [0, 1, 2])
+    #expect(Audience.Summary.shown(of: 5, turn: 0) == [0, 1, 2])
+    for count in 4...8 {
+        var seen = Set<Int>()
+        for turn in 0..<count {
+            let now = Audience.Summary.shown(of: count, turn: turn), next = Audience.Summary.shown(of: count, turn: turn + 1)
+            #expect(Set(now).count == 3)
+            // One comes in at the front, the others move back a place: what the layers' animation counts on.
+            #expect(Array(next.dropFirst()) == Array(now.dropLast()))
+            seen.formUnion(now)
+        }
+        #expect(seen.count == count)
+        #expect(Audience.Summary.shown(of: count, turn: count) == Audience.Summary.shown(of: count, turn: 0))
+    }
+}

@@ -13,6 +13,8 @@ public struct DanmakuQuery: Sendable, Equatable {
     public var episode: Int?
     /// The part of a split episode as `CatalogDanmakuMatcher.episodeQualifier` names it ("1" 上, "2" 中, "3" 下), or "".
     public var part: String
+    /// Another cut of the episode as `CatalogDanmakuMatcher.episodeCut` names it ("纯享", "加更"), or "".
+    public var cut: String
     /// A film: its one episode is the catalog's only one.
     public var isMovie: Bool
     public var year: String?
@@ -48,6 +50,7 @@ public struct DanmakuQuery: Sendable, Equatable {
         season = named.season ?? (useHint ? hinted?.season : nil) ?? parsed.season ?? hint?.season
         episode = parsed.episode
         part = parsed.episode == nil ? "" : parsed.part
+        cut = parsed.episode == nil ? "" : DanmakuNames.cut(context.episodeName)
         // A file without an episode number is a film unless TMDB knows it is a series; a named main feature (正片) is
         // read as before.
         isMovie = parsed.episode == nil && parsed.season == nil
@@ -67,6 +70,7 @@ public struct DanmakuQuery: Sendable, Equatable {
     /// The episode's name as the services are asked for it, or nil when nothing surer than the name itself was read.
     public var episodeName: String? {
         if let episode {
+            if !cut.isEmpty { return "第\(episode)期" + (["1": "上", "2": "中", "3": "下"][part] ?? "") + cut }
             let suffix = ["1": "(上)", "2": "(中)", "3": "(下)"][part] ?? ""
             return "第\(episode)集" + suffix
         }
@@ -165,10 +169,19 @@ enum DanmakuNames {
         var season: Int?, episode: Int?, part = "", movieName = false, year: String?
     }
 
+    /// Another cut of the episode, read from the episode's own name: a drive folder's note after
+    /// the file name ("04.mkv【01 第一季 纯享合集】") describes the folder, not this episode, and
+    /// reading 纯享 out of it asked for the pure cut of a main episode (#8726, as #8637 has it for
+    /// the number). `episode` reads "extra" the same way, so a note's 花絮 doesn't silence a main
+    /// episode either.
+    static func cut(_ name: String) -> String {
+        CatalogDanmakuMatcher.episodeCut(core(name))
+    }
+
     static func episode(_ name: String) -> Episode {
-        guard !CatalogDanmakuMatcher.isExtra(name) else { return Episode() }
-        var found = Episode(year: year(in: name))
         var text = core(name)
+        guard !CatalogDanmakuMatcher.isExtra(text) else { return Episode() }
+        var found = Episode(year: year(in: name))
         found.part = CatalogDanmakuMatcher.episodeQualifier(text)
         // A note the drive put after the file name ("…mkv【谷YU2026】") is gone with the extension; one around a whole
         // episode name ("【6】五月的证人") is its number.
@@ -200,11 +213,29 @@ enum DanmakuNames {
             ?? first(#"^(\d{1,3})(?:\s*[.、．:：_-]|\s|$)"#, in: rest, groups: 1) {
             found.episode = positive(Int(match[0])); return found
         }
+        if let number = releaseNumber(in: rest) {
+            found.episode = number
+            // "Name S2" beside the number: without it a later season's file would ask for the first one's comments.
+            found.season = found.season ?? first(#"(?i)(?<![a-z0-9])s0*([1-9]\d?)(?![a-z0-9])"#, in: rest, groups: 1).flatMap { Int($0[0]) }
+                ?? first(#"(?i)(?<![a-z0-9])([1-9]\d?)(?:st|nd|rd|th)\s+season(?![a-z])"#, in: rest, groups: 1).flatMap { Int($0[0]) }
+            return found
+        }
         // With the season taken out, a lone number left is the episode: "第2季-01-4K".
         if found.season != nil, let match = first(#"^[-_\s]*(\d{1,3})[-_\s]*$"#, in: rest, groups: 1) {
             found.episode = positive(Int(match[0]))
         }
         return found
+    }
+
+    /// The episode in a release group's file name, which starts with the group in brackets: a number alone in brackets
+    /// ("[Group][Name][17][1080P]") or after a dash ("[Group] Name - 17 [1080P]"), "v2" after it for a corrected file. Such
+    /// a file gave no number, so its comments were never found and a show picked by hand wasn't followed to the next
+    /// file (#9654). More than one such number says nothing, nor does the number of an opening, a trailer or a special.
+    private static func releaseNumber(in text: String) -> Int? {
+        guard text.range(of: #"^[【\[][^】\]]+[】\]]"#, options: .regularExpression) != nil,
+              text.range(of: #"(?i)(?<![a-z])(?:NCOP|NCED|SP|PV|CM|Menu)\d*(?![a-z])|[【\[](?:OP|ED)\d*[】\]]"#, options: .regularExpression) == nil else { return nil }
+        let numbers = Set(matches(#"(?i)[【\[]\s*(\d{1,3})(?:v\d)?\s*[】\]]"#, in: text) + matches(#"(?i)\s-\s*(\d{1,3})(?:v\d)?(?=\s*(?:[【\[(（]|$))"#, in: text))
+        return numbers.count == 1 ? positive(numbers.first.flatMap { Int($0) }) : nil
     }
 
     /// A title without edition notes, with its season apart: "庆余年第二季" is 庆余年, 2.

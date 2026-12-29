@@ -7,46 +7,39 @@ import TVCore
 
 // MARK: Glow
 
-/// Light behind the Settings page: three slow blooms in the app icon's colours over the theme's canvas. Radial
-/// gradients rather than blurred shapes, so the slow drift costs next to nothing to draw.
+/// Light behind the Settings page: three slow blooms in the app icon's colours over the theme's canvas, moved by Core
+/// Animation (`DriftingGlows`).
 struct SettingsGlow: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var drift = false
     var body: some View {
         GeometryReader { proxy in
             let w = proxy.size.width, h = proxy.size.height
             let strength = scheme == .dark ? 1.0 : 0.6
-            ZStack {
-                bloom(Color(red: 0.52, green: 0.38, blue: 1), radius: w * 0.95, opacity: 0.5 * strength)
-                    .position(x: drift ? w * 0.12 : w * 0.3, y: drift ? h * 0.02 : h * 0.08)
-                bloom(Color(red: 0.12, green: 0.62, blue: 1), radius: w * 0.8, opacity: 0.34 * strength)
-                    .position(x: drift ? w * 0.95 : w * 0.8, y: drift ? h * 0.26 : h * 0.18)
-                bloom(Color(red: 1, green: 0.4, blue: 0.62), radius: w * 0.85, opacity: 0.2 * strength)
-                    .position(x: drift ? w * 0.25 : w * 0.4, y: drift ? h * 0.72 : h * 0.62)
-            }
+            DriftingGlows(glows: [
+                bloom(Color(red: 0.52, green: 0.38, blue: 1), radius: w * 0.95, opacity: 0.5 * strength,
+                      from: CGPoint(x: w * 0.3, y: h * 0.08), to: CGPoint(x: w * 0.12, y: h * 0.02)),
+                bloom(Color(red: 0.12, green: 0.62, blue: 1), radius: w * 0.8, opacity: 0.34 * strength,
+                      from: CGPoint(x: w * 0.8, y: h * 0.18), to: CGPoint(x: w * 0.95, y: h * 0.26)),
+                bloom(Color(red: 1, green: 0.4, blue: 0.62), radius: w * 0.85, opacity: 0.2 * strength,
+                      from: CGPoint(x: w * 0.4, y: h * 0.62), to: CGPoint(x: w * 0.25, y: h * 0.72)),
+            ], duration: 16, curve: [0.42, 0, 0.58, 1], still: reduceMotion)
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 16).repeatForever(autoreverses: true)) { drift = true }
-        }
     }
 
-    private func bloom(_ color: Color, radius: CGFloat, opacity: Double) -> some View {
-        Circle()
-            .fill(RadialGradient(colors: [color.opacity(opacity), color.opacity(opacity * 0.35), color.opacity(0)],
-                                 center: .center, startRadius: 0, endRadius: radius))
-            .frame(width: radius * 2, height: radius * 2)
+    private func bloom(_ color: Color, radius: CGFloat, opacity: Double, from: CGPoint, to: CGPoint) -> DriftingGlows.Glow {
+        let colors = [opacity, opacity * 0.35, 0].map { color.opacity($0).resolve(in: EnvironmentValues()) }
+        return .init(colors: colors, size: CGSize(width: radius * 2, height: radius * 2), from: from, to: to)
     }
 }
 
 extension SettingsStyle {
     /// A frosted surface on the Settings page, with a quiet edge on themes where the material needs definition.
-    static func glassPlate(radius: CGFloat, interactive: Bool = true) -> some View {
-        SettingsGlassPlate(radius: radius, interactive: interactive)
+    static func glassPlate(radius: CGFloat) -> some View {
+        SettingsGlassPlate(radius: radius)
     }
     /// A row of a frosted card, edge to edge: the list clips a section's rows to its rounded shape, so they read as
     /// one card while each stays a row (#4506). Material rather than glass, which would light every row's edge.
@@ -73,14 +66,15 @@ private struct SettingsGlassRow: View {
 
 private struct SettingsGlassPlate: View {
     let radius: CGFloat
-    let interactive: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.settingsCardLit) private var lit
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let style = interactive ? GlassStyle.regular.interactive() : .regular
-        shape.fill(.white.opacity(lit ? (colorScheme == .dark ? 0.1 : 0.3) : 0.035))
+        // Interactive glass can light up under a touch on the tab bar or mini player (#7854).
+        // On a button, let the button decide when its glass can respond.
+        let style = lit == false ? GlassStyle.regular : .regular.interactive()
+        shape.fill(.white.opacity(lit == true ? (colorScheme == .dark ? 0.1 : 0.3) : 0.035))
             .animation(.smooth(duration: 0.2), value: lit)
             .glassSurface(style, in: shape)
             .overlay {
@@ -93,8 +87,8 @@ private struct SettingsGlassPlate: View {
 extension EnvironmentValues {
     /// Whether the rows are over the main Settings page's glow, among glass cards.
     @Entry var settingsGlow = false
-    /// A card's button is pressed or under the pointer: the card's glass lights up.
-    @Entry var settingsCardLit = false
+    /// A card's button is pressed or under the pointer. Nil for glass outside a card button.
+    @Entry var settingsCardLit: Bool? = nil
 }
 
 /// A Settings card as a button: under the pointer or pressed its glass lights up, and a press sinks it a little.
@@ -230,7 +224,8 @@ struct StorageUsage: Sendable, Equatable {
         if LocalCacheFiles.clears(path) { return .cache }
         if ["/com.tvbox.yingxia/Manga", "/com.tvbox.yingxia/Novel"].contains(where: path.contains) { return .reading }
         if ["/com.tvbox.yingxia/Embedded", "/com.tvbox.yingxia/JarHost", "/com.tvbox.yingxia/PluginDownloads",
-            "/com.tvbox.yingxia/LXSources", "/com.tvbox.yingxia/MusicExtensions"].contains(where: path.contains) { return .plugins }
+            "/com.tvbox.yingxia/LXSources", "/com.tvbox.yingxia/MusicExtensions",
+            "/com.tvbox.yingxia/Scripts"].contains(where: path.contains) { return .plugins }
         // The rest of Caches and tmp: Clear Local Cache never touches it (`LocalCacheFiles`).
         return .other
     }

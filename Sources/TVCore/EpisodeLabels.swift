@@ -34,11 +34,11 @@ public enum EpisodeLabels {
         var found: [Int: Mark] = [:]
         for (index, name) in cleaned.enumerated() { if let mark = marked(name) { found[index] = mark } }
         if !enough(found.count, of: names.count) {
-            var merged = byDifference(cleaned).mapValues { Mark(season: nil, episode: $0) }
+            var merged = byDifference(cleaned.map(withoutCodec)).mapValues { Mark(season: nil, episode: $0) }
             merged.merge(found) { $1 }
             guard enough(merged.count, of: names.count) else {
                 if let shown = ranges(cleaned, language: language) { return shown }
-                guard names.count == 1, let episode = trailingEpisode(cleaned[0]) else { return nil }
+                guard names.count == 1, let episode = trailingEpisode(withoutCodec(cleaned[0])) else { return nil }
                 return [L10n.text("Episode %1$@", String(episode), language: language)]
             }
             found = merged
@@ -60,6 +60,39 @@ public enum EpisodeLabels {
             return label
         }
         return Set(shown).count == shown.count ? shown : nil
+    }
+
+    /// One line in episode-number order, when the source listed it in neither direction (#7550: a drive line
+    /// came back E01, E08, …). Only a line whose every name carries a number it can trust — a marker
+    /// (S01E05, EP05, 第5集) or the bare number itself — is reordered, and only when that order is neither
+    /// ascending nor descending: a source that lists newest first keeps its order (the pickers' reverse
+    /// button turns it around), and a line with a trailer or any unnumbered name is left exactly as listed.
+    /// Episodes keep their ids, so history matching by name and id is unaffected.
+    static func inNumberOrder(_ episodes: [Episode]) -> [Episode] {
+        guard episodes.count > 2 else { return episodes }
+        var keys: [Int] = [], seasons = 0
+        for episode in episodes {
+            guard let mark = numberMark(episode.name) else { return episodes }
+            if mark.season != nil { seasons += 1 }
+            // A marked episode is at most four digits, so season and episode pack into one ordering key.
+            keys.append((mark.season ?? 0) * 10_000 + mark.episode)
+        }
+        // Seasons on some names only: the numbers are not one sequence, so leave the line alone.
+        guard seasons == 0 || seasons == episodes.count else { return episodes }
+        let ascending = !zip(keys, keys.dropFirst()).contains { $0.0 > $0.1 }
+        let descending = !zip(keys, keys.dropFirst()).contains { $0.0 < $0.1 }
+        guard !ascending, !descending else { return episodes }
+        return episodes.enumerated()
+            .sorted { keys[$0.offset] != keys[$1.offset] ? keys[$0.offset] < keys[$1.offset] : $0.offset < $1.offset }
+            .map(\.element)
+    }
+
+    private static func numberMark(_ name: String) -> Mark? {
+        let cleaned = clean(name)
+        if !cleaned.isEmpty, cleaned.allSatisfy({ $0.isASCII && $0.isNumber }), let episode = Int(cleaned) {
+            return Mark(season: nil, episode: episode)
+        }
+        return marked(cleaned)
     }
 
     /// A source's bare episode number ("1", "02") as the localized short label (第1集 / Episode 1).
@@ -116,6 +149,7 @@ public enum EpisodeLabels {
         try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }
     private static let sizeTag = regex(#"^\s*\[([\d.]+\s*[kmgt]?b)\]\s*"#)
+    private static let trailingSizeTag = regex(#"\s*\[[\d.]+\s*[kmgt]?b\]\s*$"#)
     /// 2160p, 4K, 8K, 1080p: the picture's resolution, wherever it stands in a name.
     private static let resolutionDetail = regex(#"(?<![a-z0-9])(4k|8k|2160p|1080p|720p|480p)(?![a-z0-9])"#)
     private static let fileExtension = regex(#"\.(?:mkv|mp4|m4v|ts|avi|rmvb|flv|mov|wmv|iso|webm|m2ts)$"#)
@@ -133,6 +167,8 @@ public enum EpisodeLabels {
     private static let leadingNumber = regex(#"^(\d{1,3})(?=[ ._~-])"#)
     /// A version at the end, "AAC2.0" or "DDP5.1", not an episode.
     private static let versionNumber = regex(#"[0-9]\.[0-9]$"#)
+    /// H.265, H 264, H-265, x265: the codec, whose number read as episode 265 where a film's name ends with it (#9968).
+    private static let codecNumber = regex(#"(?<![a-z0-9])([hx][ ._-]?)26[3-6](?![0-9])"#)
     /// A date at the end, "2026.01.02", not an episode.
     private static let dateStamp = regex(#"(?:19|20)[0-9]{2}[._-][0-9]{1,2}[._-][0-9]{1,2}$"#)
     private static let qualityTag = regex(#"^(?:2160p|1080p|720p|480p|4k|8k|hdr\d*|dv|dovi|hevc|h26[45]|x26[45]|60fps|国语|粤语|英语|中字|双语)$"#)
@@ -149,7 +185,14 @@ public enum EpisodeLabels {
     static func clean(_ name: String) -> String {
         replacing(fileExtension, in: replacing(shareTag, in: replacing(sizeTag, in: name))).trimmingCharacters(in: .whitespaces)
     }
-    private static func isFileName(_ name: String) -> Bool {
+    /// The name with its codec's number gone, for reading an episode from what is left.
+    private static func withoutCodec(_ name: String) -> String {
+        codecNumber.stringByReplacingMatches(in: name, range: NSRange(name.startIndex..., in: name), withTemplate: "$1")
+    }
+    /// A file's name without its extension and without its size, whichever end the source put that at:
+    /// "X.mp4 [16.39GB]" as "[16.39GB] X.mp4" (#9524).
+    static func fileTitle(_ name: String) -> String { clean(replacing(trailingSizeTag, in: name)) }
+    static func isFileName(_ name: String) -> Bool {
         groups(fileExtension, in: replacing(shareTag, in: name)) != nil || clean(name).count > 12
     }
     private static func enough(_ count: Int, of total: Int) -> Bool { count * 10 >= total * 6 }

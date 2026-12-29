@@ -186,7 +186,10 @@ public enum TelegramSource {
     /// episode of its own: a series is posted as one share of the whole season. A share that can't be read stays one
     /// line, which plays its first video.
     static func quarkShares(in post: Post) async -> [String: [QuarkFiles.SharedVideo]] {
-        let links = post.links.compactMap { link in URL(string: link.url).flatMap(QuarkShareLink.init).map { (link.url, $0) } }.prefix(4)
+        // The same share is often linked twice in one post; duplicates must not spend the four expansions.
+        var seen: Set<String> = []
+        let links = post.links.compactMap { link in URL(string: link.url).flatMap(QuarkShareLink.init).map { (link.url, $0) } }
+            .filter { seen.insert($0.1.id + "?" + $0.1.passcode).inserted }.prefix(4)
         return await withTaskGroup(of: (String, [QuarkFiles.SharedVideo])?.self) { group in
             for (address, share) in links {
                 group.addTask { (try? await QuarkFiles.quark.sharedVideos(share)).map { (address, $0.videos) } }
@@ -280,7 +283,8 @@ public enum TelegramSource {
 
     /// A post's details: its own video first, then its comment-thread episode ranges and
     /// external lines, in the order the post writes them. A Quark share whose videos are in `shares` is a line group
-    /// of its own, one episode per video, and comes first when the post has no video of its own.
+    /// of its own, one episode per video, and comes first when the post has no video of its own. One whose videos are in
+    /// several folders (seasons, picture formats) is a group per folder, since their files often have the same names.
     static func details(_ post: Post, channel: String, endpoint: TelegramEndpoint = .direct,
                         shares: [String: [QuarkFiles.SharedVideo]] = [:]) throws -> [String: JSONValue] {
         var episodes: [(name: String, address: String)] = []
@@ -290,12 +294,24 @@ public enum TelegramSource {
             episodes.append((lineName(name.isEmpty ? L10n.text("Play") : name), address))
         }
         var drives: [(name: String, episodes: [String])] = []
+        var shared = 0
         if let video = post.video { add(L10n.text("Play"), video) }
         for link in post.links {
             if let videos = shares[link.url], !videos.isEmpty, let share = URL(string: link.url).flatMap(QuarkShareLink.init),
                seen.insert(link.url).inserted {
-                let name = drives.isEmpty ? L10n.text("Quark") : "\(L10n.text("Quark")) \(drives.count + 1)"
-                drives.append((name, videos.map { "\(lineName(($0.name as NSString).deletingPathExtension))$\(share.address(file: $0.fid))" }))
+                shared += 1
+                let name = shared == 1 ? L10n.text("Quark") : "\(L10n.text("Quark")) \(shared)"
+                var folders: [[String]] = []
+                for video in videos where !folders.contains(video.folder) { folders.append(video.folder) }
+                // What every folder's path starts with (the series' own folder) says nothing.
+                var common = folders.first ?? []
+                for folder in folders { common = Array(zip(common, folder).prefix { $0 == $1 }.map(\.0)) }
+                for folder in folders {
+                    let label = folder.dropFirst(common.count).joined(separator: " / ")
+                    drives.append((label.isEmpty ? name : lineName("\(name) · \(label)"), videos.filter { $0.folder == folder }.map {
+                        "\(lineName(($0.name as NSString).deletingPathExtension))$\(share.address(file: $0.fid))"
+                    }))
+                }
                 continue
             }
             add(link.name, embedAddress(link.url, endpoint: endpoint))
@@ -448,12 +464,12 @@ public enum TelegramSource {
             }
             return href.contains("?q=") ? nil : Link(name: name, url: href)
         }
-        // A code written beside a Baidu link belongs to the links that have no `pwd` of their own.
+        // A code written beside a Baidu or Quark link belongs to the links that have no `pwd` of their own.
         if let password, !password.isEmpty {
             found = found.map { link in
                 guard var components = URLComponents(string: link.url),
                       let host = components.host?.lowercased(),
-                      host == "pan.baidu.com" || host == "yun.baidu.com" || host.hasSuffix(".pan.baidu.com"),
+                      host == "pan.baidu.com" || host == "yun.baidu.com" || host.hasSuffix(".pan.baidu.com") || host == "pan.quark.cn",
                       components.queryItems?.contains(where: { $0.name == "pwd" }) != true else { return link }
                 components.queryItems = (components.queryItems ?? []) + [URLQueryItem(name: "pwd", value: password)]
                 return components.url.map { Link(name: link.name, url: $0.absoluteString) } ?? link

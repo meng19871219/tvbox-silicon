@@ -135,7 +135,7 @@ import AVKit
     /// The record's id in the shelf: a song can be in the queue twice.
     static func id(_ offset: Int, _ track: MusicTrack) -> String { "\(offset):\(track.id)" }
 
-    func sync(_ music: MusicPlaybackSession, size: CGSize, top: CGFloat, bottom: CGFloat) {
+    func sync(_ music: MusicPlaybackSession, size: CGSize, top: CGFloat, bottom: CGFloat, rotation: TurntableRotation) {
         guard let stage, size.width > 0, size.height > 0 else { return }
         var inputs = stage.inputs
         let queue = music.queue?.tracks ?? []
@@ -147,6 +147,7 @@ import AVKit
         }
         inputs.current = music.queue?.index
         inputs.playing = music.isPlaying
+        inputs.rotation = rotation
         inputs.progress = MusicSkinParts.fraction(music)
         inputs.browsing = browsing
         inputs.aside = lyrics
@@ -248,6 +249,15 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
     @State private var bottomInset: CGFloat = 0
     @AppStorage("musicShowsTranslation") private var showsTranslation = true
     @StoredSetting(TurntableDeck.key) private var deck = TurntableDeck.standard
+    @StoredSetting(TurntableRotation.key) private var rotation = TurntableRotation.standard
+    #if os(iOS)
+    /// Music Settings › Auto-Hide Controls in Lyrics (#8165, #10019): off unless switched on.
+    @StoredSetting(MusicLyricsAutoHide.key) private var lyricsAutoHide = false
+    /// With the lyrics open and the song playing, the title, controls and deck fade after a few seconds untouched,
+    /// leaving the lines alone; a tap anywhere brings them back.
+    @State private var lyricsAlone = false
+    @State private var lyricsIdle: Task<Void, Never>?
+    #endif
 
     /// The scene and its clocks run only while this skin is the one showing. Switching skins cross-fades the old
     /// one out with the player still presented, so `presentsPlayer` alone left the turntable's SceneKit stage and
@@ -268,9 +278,17 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
             let insets = EdgeInsets()
             #endif
             let screen = CGSize(width: size.width + insets.leading + insets.trailing, height: size.height + insets.top + insets.bottom)
+            // Upright lyrics with Auto-Hide on take the whole height, as Standard Now Playing does (#8165, #10019).
+            #if os(iOS)
+            let fullLyrics = lyricsAutoHide && !wide && director.lyrics
+            let lyricsHidden = lyricsAlone
+            #else
+            let fullLyrics = false
+            let lyricsHidden = false
+            #endif
             ZStack {
                 if let stage = director.stage {
-                    TurntableSceneView(director: director, stage: stage, active: live, pace: director.pace, browsing: director.browsing,
+                    TurntableScene(director: director, stage: stage, active: live && !lyricsHidden, browsing: director.browsing,
                                        recordsPerPoint: 1 / max(40, size.height * (wide ? 0.11 : 0.08)),
                                        scroll: { director.scroll(by: $0) },
                                        endScroll: { director.endScroll(velocity: $0) },
@@ -278,15 +296,25 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
                         #if os(iOS)
                         .ignoresSafeArea()
                         #endif
+                        .opacity(lyricsHidden ? 0 : 1)
+                        .allowsHitTesting(!lyricsHidden)
                         .accessibilityHidden(true)
                 } else if director.failed {
                     Text(L10n.text("The turntable couldn't be loaded.")).foregroundStyle(.secondary)
                 }
                 caption(screen: screen, insets: insets, wide: wide)
-                if director.lyrics { lyricsPanel(size: size, wide: wide) }
+                if director.lyrics { lyricsPanel(size: size, wide: wide, fullLyrics: fullLyrics, tapSeeks: !lyricsHidden) }
                 controls(music, wide: wide)
+                    #if os(iOS)
+                    .modifier(TurntableChromeFade(hidden: lyricsAlone))
+                    #endif
             }
             .background { TurntableStageSync(director: director, size: screen, top: topInset, bottom: bottomInset) }
+            #if os(iOS)
+            // Any touch wakes the faded controls; the buttons under it still take theirs.
+            .contentShape(.rect)
+            .simultaneousGesture(TapGesture().onEnded { wakeLyrics() })
+            #endif
         }
         .foregroundStyle(.white)
         .tint(.white)
@@ -310,6 +338,13 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
         #if DEBUG
         .task { await qaScript(music) }
         #endif
+        #if os(iOS)
+        .onChange(of: director.lyrics) { _, _ in wakeLyrics() }
+        .onChange(of: music.isPlaying) { _, _ in wakeLyrics() }
+        .onChange(of: music.lyrics?.lines.count) { _, _ in wakeLyrics() }
+        .onChange(of: lyricsAutoHide) { _, _ in wakeLyrics() }
+        .onDisappear { lyricsIdle?.cancel() }
+        #endif
     }
 
     /// The room: dark, lit from above in the colour of the cover.
@@ -332,7 +367,7 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
         let index = director.focused
         if let track = director.record(index), let stage = director.stage {
             // Read every frame from the scene, so it slides and fades with the shelf.
-            TimelineView(.animation(minimumInterval: 1 / 60, paused: !live || director.pace != .moving)) { _ in
+            TurntableClock(director: director, active: live) {
                 let place = stage.captionPoint()
                 let width = min(screen.width * 0.4, max(120, place.width * screen.width))
                 let playing = index == store.music.queue?.index
@@ -428,17 +463,37 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
     }
 
     /// The lyrics where the shelf stands: a column on the left of a wide view, beside the deck; over the whole of a tall one.
-    @ViewBuilder private func lyricsPanel(size: CGSize, wide: Bool) -> some View {
+    /// The wide column stands on a dimmed ground of its own, as the tall one does: the deck behind it no longer
+    /// runs through the lines (#5167).
+    /// Upright, with Auto-Hide Controls in Lyrics on, the lines run the whole height and the title and controls float
+    /// over them, then fade, as Standard Now Playing already does (#8165, #10019).
+    @ViewBuilder private func lyricsPanel(size: CGSize, wide: Bool, fullLyrics: Bool, tapSeeks: Bool) -> some View {
         if wide {
-            MusicNowPlayingLyrics(showsTranslation: showsTranslation)
+            MusicNowPlayingLyrics(showsTranslation: showsTranslation, tapSeeks: tapSeeks)
                 .frame(width: min(560, size.width * 0.4))
                 .padding(.leading, max(28, size.width * 0.05))
                 .padding(.top, topInset)
                 .padding(.bottom, bottomInset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .background {
+                    LinearGradient(stops: [.init(color: .black.opacity(0.62), location: 0),
+                                           .init(color: .black.opacity(0.62), location: 0.42),
+                                           .init(color: .clear, location: 0.62)],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .ignoresSafeArea()
+                        // It covers the deck too, which is still tapped and dragged.
+                        .allowsHitTesting(false)
+                }
                 .transition(.move(edge: .leading).combined(with: .opacity))
+        } else if fullLyrics {
+            MusicNowPlayingLyrics(showsTranslation: showsTranslation, topRoom: topInset, tapSeeks: tapSeeks)
+                .padding(.horizontal, 24)
+                .mask { lyricsMask }
+                .ignoresSafeArea(.container, edges: .vertical)
+                .background { Color.black.opacity(0.62).ignoresSafeArea() }
+                .transition(.opacity)
         } else {
-            MusicNowPlayingLyrics(showsTranslation: showsTranslation)
+            MusicNowPlayingLyrics(showsTranslation: showsTranslation, tapSeeks: tapSeeks)
                 .padding(.horizontal, 24)
                 .padding(.top, topInset)
                 .padding(.bottom, bottomInset)
@@ -446,6 +501,41 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
                 .transition(.opacity)
         }
     }
+
+    /// Full-height lyrics fade out behind the title and controls while those show.
+    private var lyricsMask: some View {
+        ZStack {
+            VStack(spacing: 0) {
+                LinearGradient(stops: [.init(color: .clear, location: 0.8), .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: topInset)
+                Color.black
+                LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .clear, location: 0.12)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: bottomInset)
+            }
+            #if os(iOS)
+            Color.black.opacity(lyricsAlone ? 1 : 0)
+            #endif
+        }
+    }
+
+    #if os(iOS)
+    /// Shows the controls again and, with the lyrics open and the song playing, fades them after three seconds
+    /// untouched (#8165, #10019). Only with lines to read; never with VoiceOver, which reads the controls.
+    private func wakeLyrics() {
+        lyricsIdle?.cancel()
+        if lyricsAlone { withAnimation(.smooth(duration: 0.3)) { lyricsAlone = false } }
+        guard MusicLyricsAutoHide.canHide(enabled: lyricsAutoHide, lyricsOpen: director.lyrics, playing: store.music.isPlaying,
+                                          hasLines: store.music.lyrics?.lines.isEmpty == false,
+                                          voiceOver: UIAccessibility.isVoiceOverRunning) else { return }
+        lyricsIdle = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled, MusicLyricsAutoHide.canHide(enabled: lyricsAutoHide, lyricsOpen: director.lyrics,
+                                                                playing: store.music.isPlaying,
+                                                                hasLines: store.music.lyrics?.lines.isEmpty == false) else { return }
+            withAnimation(.smooth(duration: 0.6)) { lyricsAlone = true }
+        }
+    }
+    #endif
 
     private func lyricsButton(size: CGFloat) -> some View {
         Button { withAnimation(.smooth) { director.lyrics.toggle() } } label: {
@@ -476,6 +566,11 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
                 ForEach(TurntableDeck.allCases, id: \.self) { Text($0.name).tag($0) }
             }
             .pickerStyle(.inline)
+            Divider()
+            Picker(L10n.text("Record Rotation Speed"), selection: $rotation) {
+                ForEach(TurntableRotation.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.menu)
         } label: {
             Image(systemName: "record.circle")
                 .font(.system(size: size, weight: .medium)).frame(width: size * 2, height: size * 2).contentShape(.rect)
@@ -492,10 +587,10 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
     private func macPanel(_ music: MusicPlaybackSession) -> some View {
         HStack(spacing: 22) {
             VStack(alignment: .leading, spacing: 3) {
-                MusicNowPlayingLink(.album, track: music.track) {
+                MusicTrackLink(.album, track: music.track) {
                     Text(music.track?.title ?? "").font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 }
-                MusicNowPlayingLink(.artist, track: music.track) { Text(MusicSkinParts.byline(music.track)).lineLimit(1) }
+                MusicBylineLinks(track: music.track)
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             }
             .frame(width: 190, alignment: .leading)
@@ -503,7 +598,7 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
             MusicScrubber().frame(maxWidth: .infinity).padding(.top, 14)
             MusicLikeCurrentButton(size: 15, frame: 30, off: .primary)
             // The Mac's toggle, as the other styles draw Shuffle (#5728).
-            MusicMacButton(symbol: "shuffle", label: "Shuffle", size: 15, on: music.shuffled, frame: 30) { music.toggleShuffle() }
+            MusicMacButton(symbol: music.playOrder.symbol, label: music.playOrder.label, size: 15, on: music.playOrder != .inOrder, frame: 30) { music.cyclePlayOrder() }
             lyricsButton(size: 15)
             recordsButton(size: 15)
             deckButton(size: 15)
@@ -541,13 +636,15 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
     private func phoneBar(_ music: MusicPlaybackSession) -> some View {
         HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
-                MusicNowPlayingLink(.album, track: music.track) {
+                MusicTrackLink(.album, track: music.track) {
                     Text(music.track?.title ?? "").font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 }
-                MusicNowPlayingLink(.artist, track: music.track) { Text(MusicSkinParts.byline(music.track)).lineLimit(1) }
+                MusicBylineLinks(track: music.track)
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             }
             .frame(width: 150, alignment: .leading)
+            .contentShape(.rect)
+            .simultaneousGesture(trackSwipe(music))
             transport(music, size: 17, play: 44)
             MusicScrubber().frame(maxWidth: .infinity).padding(.top, 14)
             MusicLikeCurrentButton(size: 16, frame: 36, off: .white.opacity(0.55))
@@ -561,39 +658,42 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
     }
 
     private func repeatButton(_ music: MusicPlaybackSession) -> some View {
-        Button { music.cycleRepeat() } label: {
-            Image(systemName: music.activeRepeat.symbol).font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(music.activeRepeat == .off ? .white.opacity(0.55) : .white)
+        Button { music.toggleListRepeat() } label: {
+            Image(systemName: "repeat").font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(music.activeListRepeat ? .white : .white.opacity(0.55))
                 .frame(width: 36, height: 36).contentShape(.rect)
         }
         .buttonStyle(.plain)
         .disabled(!music.offersRepeat)
         .accessibilityLabel(L10n.text("Repeat"))
-        .accessibilityValue(music.activeRepeat.label)
+        .accessibilityValue(L10n.text(music.activeListRepeat ? "Repeat All" : "Repeat Off"))
     }
 
     private func shuffleButton(_ music: MusicPlaybackSession) -> some View {
-        Button { music.toggleShuffle() } label: {
-            Image(systemName: "shuffle").font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(music.shuffled ? .white : .white.opacity(0.55))
+        Button { music.cyclePlayOrder() } label: {
+            Image(systemName: music.playOrder.symbol).font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(music.playOrder != .inOrder ? .white : .white.opacity(0.55))
                 .frame(width: 36, height: 36).contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(L10n.text("Shuffle"))
-        .accessibilityAddTraits(music.shuffled ? .isSelected : [])
+        .accessibilityLabel(L10n.text("Play Order"))
+        .accessibilityValue(music.playOrder.label)
+        .disabled(!music.changesPlayOrder)
     }
 
     private func phonePanel(_ music: MusicPlaybackSession) -> some View {
         VStack(spacing: 14) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    MusicNowPlayingLink(.album, track: music.track) {
+                    MusicTrackLink(.album, track: music.track) {
                         Text(music.track?.title ?? "").font(.system(size: 21, weight: .bold)).lineLimit(1)
                     }
-                    MusicNowPlayingLink(.artist, track: music.track) { Text(MusicSkinParts.byline(music.track)).lineLimit(1) }
+                    MusicBylineLinks(track: music.track)
                         .font(.system(size: 15)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
+                .simultaneousGesture(trackSwipe(music))
                 MusicLikeCurrentButton(size: 20, frame: 40, off: .white.opacity(0.8)) { Circle().fill(.clear).glassSurface(.regular, in: Circle()) }
             }
             MusicScrubber()
@@ -611,6 +711,20 @@ struct MusicTurntableNowPlaying<Menu: View>: View {
         .background {
             LinearGradient(colors: [.clear, .black.opacity(0.45), .black.opacity(0.6)], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
+        }
+    }
+    /// Swipe over the title and byline to change tracks. The 3D stage keeps its gestures for orbiting the deck and
+    /// browsing records, and the scrubber, buttons and lyrics retain their own touch regions (#5167).
+    private func trackSwipe(_ music: MusicPlaybackSession) -> some Gesture {
+        DragGesture(minimumDistance: 24).onEnded { value in
+            guard live, music.track != nil else { return }
+            switch TurntableTrackSwipe.direction(dx: Double(value.translation.width), dy: Double(value.translation.height)) {
+            case .next:
+                if music.canAdvance { music.next() }
+            case .previous:
+                if music.queue != nil { music.previous() }
+            case nil: break
+            }
         }
     }
     #endif
@@ -680,6 +794,7 @@ extension TurntableDeck {
 /// open menu flickered, and picking a deck or a style lagged (#6290, #6400). Here a tick redraws only this empty view.
 private struct TurntableStageSync: View {
     @Environment(Store.self) private var store
+    @StoredSetting(TurntableRotation.key) private var rotation = TurntableRotation.standard
     let director: TurntableDirector
     let size: CGSize
     let top: CGFloat
@@ -689,8 +804,8 @@ private struct TurntableStageSync: View {
         let music = store.music
         Color.clear
             .onChange(of: TurntableSync(music: music, size: size, top: top, bottom: bottom, browsing: director.browsing,
-                                        lyrics: director.lyrics, deck: director.stage?.kind), initial: true) { _, _ in
-                director.sync(music, size: size, top: top, bottom: bottom)
+                                        lyrics: director.lyrics, deck: director.stage?.kind, rotation: rotation), initial: true) { _, _ in
+                director.sync(music, size: size, top: top, bottom: bottom, rotation: rotation)
             }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -699,7 +814,8 @@ private struct TurntableStageSync: View {
 
 /// What the stage follows: when any of it changes, the stage hears.
 private struct TurntableSync: Equatable {
-    let queue: [String]
+    // Share the queue's buffer across ticks. Mapping every ID also missed a cover arriving for the same song.
+    let queue: [MusicTrack]
     let index: Int?
     let playing: Bool
     let progress: Double
@@ -710,9 +826,10 @@ private struct TurntableSync: Equatable {
     let lyrics: Bool
     /// The deck on the stage, once it has been built; another deck is another stage, to be told everything again.
     let deck: TurntableDeck?
+    let rotation: TurntableRotation
 
-    @MainActor init(music: MusicPlaybackSession, size: CGSize, top: CGFloat, bottom: CGFloat, browsing: Bool, lyrics: Bool, deck: TurntableDeck?) {
-        queue = music.queue?.tracks.map(\.id) ?? []
+    @MainActor init(music: MusicPlaybackSession, size: CGSize, top: CGFloat, bottom: CGFloat, browsing: Bool, lyrics: Bool, deck: TurntableDeck?, rotation: TurntableRotation) {
+        queue = music.queue?.tracks ?? []
         index = music.queue?.index
         playing = music.isPlaying
         // Fine enough for the arm, coarse enough not to sync on every tick.
@@ -723,6 +840,7 @@ private struct TurntableSync: Equatable {
         self.browsing = browsing
         self.lyrics = lyrics
         self.deck = deck
+        self.rotation = rotation
     }
 }
 
@@ -733,13 +851,15 @@ private struct TurntableDots: View {
     let playing: Bool
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The timeline stops while the app is off screen (`ScenePhase.hidesApp`), as the other skins' do.
+    @Environment(\.scenePhase) private var scenePhase
     @State private var clock = Date()
 
     var body: some View {
         GeometryReader { proxy in
             let grid = HeroDotGrid(box: proxy.size, pitch: 16, noiseScale: 220)
             if DotShaders.supported {
-                TimelineView(.animation(minimumInterval: 1 / 20, paused: !playing || reduceMotion)) { context in
+                TimelineView(.animation(minimumInterval: 1 / 20, paused: !playing || reduceMotion || scenePhase.hidesApp)) { context in
                     // Half the heroes' breathing pace: a backdrop, not a show.
                     let time = reduceMotion ? 0 : Float(context.date.timeIntervalSince(clock) * HeroCoverLook.breathing * 0.5)
                     Rectangle().fill(tint).brightness(0.3)
@@ -758,6 +878,17 @@ private struct TurntableDots: View {
         .accessibilityHidden(true)
     }
 }
+
+#if os(iOS)
+/// The title, scrubber and buttons over the lyrics, faded while the lines are left alone (#8165, #10019): they keep
+/// their places, so the lines don't jump, and take no touches while hidden.
+private struct TurntableChromeFade: ViewModifier {
+    let hidden: Bool
+    func body(content: Content) -> some View {
+        content.opacity(hidden ? 0 : 1).allowsHitTesting(!hidden).accessibilityHidden(hidden)
+    }
+}
+#endif
 
 private extension View {
     /// Keeps a view's height (plus a margin) in a binding, for the stage to keep the deck clear of it.
@@ -799,6 +930,35 @@ private struct TurntableRoutePicker: UIViewRepresentable {
     var orbit: (_ yaw: Double, _ pitch: Double) -> Void
     var tap: (CGPoint) -> Void
     var onShelf: (CGPoint) -> Bool
+}
+
+/// The stage's view, reading by itself whether the stage moves. The pace changes with every step of the song's
+/// progress; read in the player's own body it redrew the whole style each time, and an open menu's rows blinked (#9794).
+private struct TurntableScene: View {
+    let director: TurntableDirector
+    let stage: TurntableStage
+    let active: Bool
+    let browsing: Bool
+    let recordsPerPoint: Double
+    let scroll: (Double) -> Void
+    let endScroll: (Double) -> Void
+    let tap: (TurntableStage.Target?) -> Void
+
+    var body: some View {
+        TurntableSceneView(director: director, stage: stage, active: active, pace: director.pace, browsing: browsing,
+                           recordsPerPoint: recordsPerPoint, scroll: scroll, endScroll: endScroll, tap: tap)
+    }
+}
+
+/// Redraws its content every frame while the stage moves, and stops with it, without waking the view around it (#9794).
+private struct TurntableClock<Content: View>: View {
+    let director: TurntableDirector
+    let active: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: !active || director.pace != .moving)) { _ in content() }
+    }
 }
 
 /// The stage in a SceneKit view, clear so the backdrop shows through. It draws only while Now Playing is open.
@@ -1065,7 +1225,7 @@ final class TurntableSCNView: SCNView {
                 gestures.scroll(-Double(moved.y - last.y) * gestures.recordsPerPoint)
             } else {
                 gestures.orbit(Double(moved.x - last.x) * TurntableSceneView.degreesPerPoint,
-                               -Double(moved.y - last.y) * TurntableSceneView.degreesPerPoint * 0.5)
+                               TurntableOrbit.pitch(dragY: Double(moved.y - last.y), degreesPerPoint: TurntableSceneView.degreesPerPoint))
             }
             last = moved
         case .ended, .cancelled:
@@ -1105,7 +1265,7 @@ struct MusicTurntableTV: View {
             let size = proxy.size
             ZStack {
                 if let stage = director.stage {
-                    TurntableSceneView(director: director, stage: stage, active: music.presentsPlayer, pace: director.pace, browsing: director.browsing, recordsPerPoint: 0,
+                    TurntableScene(director: director, stage: stage, active: music.presentsPlayer, browsing: director.browsing, recordsPerPoint: 0,
                                        scroll: { _ in }, endScroll: { _ in }, tap: { _ in })
                 } else if director.failed {
                     Text(L10n.text("The turntable couldn't be loaded.")).foregroundStyle(.secondary)
@@ -1149,7 +1309,7 @@ struct MusicTurntableTV: View {
         let index = director.focused
         if let track = director.record(index), let stage = director.stage {
             // Read every frame from the scene, so it slides and fades with the shelf.
-            TimelineView(.animation(minimumInterval: 1 / 60, paused: !store.music.presentsPlayer || director.pace != .moving)) { _ in
+            TurntableClock(director: director, active: store.music.presentsPlayer) {
                 let music = store.music
                 let place = stage.captionPoint()
                 let width = min(size.width * 0.34, max(260, place.width * size.width))

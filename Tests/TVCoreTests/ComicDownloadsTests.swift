@@ -36,8 +36,29 @@ private actor ComicSite {
     }
 
     nonisolated var fetcher: ComicDownloadFetcher {
-        ComicDownloadFetcher(pages: { await self.list($0, $1) }, page: { _, _, url in try await self.page(url) },
+        ComicDownloadFetcher(pages: { comic, chapter, _ in await self.list(comic, chapter) }, page: { _, _, url in try await self.page(url) },
                              cover: { _ in Data("cover".utf8) }, retry: { _, failures in failures < 1 ? .milliseconds(10) : nil })
+    }
+}
+
+/// A flag a test flips while the library reads it as it would the network monitor's word.
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Bool
+    init(_ value: Bool) { stored = value }
+    var value: Bool { get { lock.withLock { stored } } set { lock.withLock { stored = newValue } } }
+}
+
+/// A page fetch that ignores cancellation and answers only when released: the first call says "old", later "new".
+private final class PageGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false, count = 0
+    var calls: Int { lock.withLock { count } }
+    func release() { lock.withLock { opened = true } }
+    func page() async -> Data {
+        let mine = lock.withLock { count += 1; return count }
+        while !lock.withLock({ opened }) { try? await Task.sleep(for: .milliseconds(10)) }
+        return Data((mine == 1 ? "old" : "new").utf8)
     }
 }
 
@@ -153,7 +174,7 @@ private actor ComicSite {
         let root = folder(), site = ComicSite(count: 4)
         defer { try? FileManager.default.removeItem(at: root) }
         let library = ComicDownloadLibrary(root: root, fetcher: ComicDownloadFetcher(
-            pages: { await site.list($0, $1) },
+            pages: { comic, chapter, _ in await site.list(comic, chapter) },
             page: { _, _, url in if url.hasSuffix("/1.jpg") { throw URLError(.timedOut) }; return try await site.page(url) },
             retry: { _, failures in failures < 1 ? .milliseconds(5) : nil }))
         library.download([chapters[0]], of: comic, in: chapters)
@@ -170,7 +191,7 @@ private actor ComicSite {
         let root = folder(), site = ComicSite(count: 40)
         defer { try? FileManager.default.removeItem(at: root) }
         let library = ComicDownloadLibrary(root: root, fetcher: ComicDownloadFetcher(
-            pages: { await site.list($0, $1) },
+            pages: { comic, chapter, _ in await site.list(comic, chapter) },
             page: { _, _, url in _ = try await site.page(url); throw TVError.http(402) }))
         library.download([chapters[0]], of: comic, in: chapters)
         let id = ComicDownload.id(comic: comic.identity, chapter: "ch1")
@@ -235,6 +256,112 @@ private actor ComicSite {
         #expect(library.items.isEmpty && library.size == 0)
         #expect(library.index.pages(comic: comic.identity, chapter: nil) == nil)
         #expect(((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).allSatisfy { $0.hasSuffix(".json") || $0.hasPrefix(DownloadIndex.fileName) })
+    }
+
+    @Test func wifiOnlyHoldsTheQueue() async throws {
+        let root = folder(), site = ComicSite(count: 2)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "comic-wifi." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "downloadsWifiOnly")
+        let offWifi = LockedFlag(true)
+        let library = ComicDownloadLibrary(root: root, fetcher: site.fetcher, defaults: defaults, offWifi: { offWifi.value })
+        library.download(Array(chapters.prefix(2)), of: comic, in: chapters)
+        // Off Wi-Fi with the switch on: nothing starts, not even a page list, and the queue says why.
+        #expect(library.items.allSatisfy { $0.status == .queued })
+        #expect(library.waitingForWifi)
+        #expect(await site.lists == 0)
+        // Wi-Fi is back: the waiting chapters go on (`wake()` stands in for the monitor's word).
+        offWifi.value = false
+        library.wake()
+        try await wait("cached") { library.completed.count == 2 }
+        #expect(!library.waitingForWifi)
+    }
+
+    @Test func wifiOnlyStopsRunningChapters() async throws {
+        let root = folder(), site = ComicSite(holdFrom: 0)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "comic-wifi." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let offWifi = LockedFlag(true)
+        let library = ComicDownloadLibrary(root: root, fetcher: site.fetcher, defaults: defaults, offWifi: { offWifi.value })
+        library.download(Array(chapters.prefix(1)), of: comic, in: chapters)
+        try await wait("running") { library.items.first?.isActive == true }
+        // The switch is turned on off Wi-Fi: the running chapter goes back to waiting, not paused.
+        defaults.set(true, forKey: "downloadsWifiOnly")
+        library.wake()
+        #expect(library.items.first?.status == .queued)
+        #expect(library.waitingForWifi)
+        // Turned off again, it goes on from where it was.
+        defaults.set(false, forKey: "downloadsWifiOnly")
+        library.wake()
+        #expect(library.items.first?.isActive == true)
+        #expect(!library.waitingForWifi)
+        library.pauseAll()
+    }
+
+    @Test func relistedSameCountDifferentOrderRefetchesMovedPages() async throws {
+        let root = folder(), site = ComicSite(count: 4)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let relist = LockedFlag(false), allow = LockedFlag(false), freshSeen = LockedFlag(false)
+        let library = ComicDownloadLibrary(root: root, fetcher: ComicDownloadFetcher(
+            pages: { comic, chapter, fresh in
+                if fresh { freshSeen.value = true }
+                if relist.value {
+                    allow.value = true
+                    return (0..<4).reversed().map { "https://img.test/\(comic.id)/\(chapter ?? "one")/\($0).jpg" }
+                }
+                return await site.list(comic, chapter)
+            },
+            page: { _, _, url in
+                if url.hasSuffix("/1.jpg"), !allow.value { throw URLError(.timedOut) }
+                return try await site.page(url)
+            },
+            retry: { _, failures in failures < 1 ? .milliseconds(5) : nil }))
+        library.download([chapters[0]], of: comic, in: chapters)
+        let id = ComicDownload.id(comic: comic.identity, chapter: "ch1")
+        try await wait("failed") { library.item(id: id)?.status == .failed }
+        #expect(pageFiles(root, "ch1").count == 3)
+        #expect(!freshSeen.value)
+        // The retry's first fetch fails on the old list, the chapter is listed again — same four pages,
+        // reversed, and asked afresh rather than from the runtime's kept page list.
+        relist.value = true
+        library.retry(id)
+        try await wait("cached") { library.completed.count == 1 }
+        #expect(freshSeen.value)
+        let pages = library.item(id: id)?.pages ?? []
+        #expect(pages == (0..<4).reversed().map { "https://img.test/c1/ch1/\($0).jpg" })
+        let folder = ComicDownloadPaths.chapterFolder(root, comic: comic.identity, chapter: "ch1")
+        for (index, url) in pages.enumerated() {
+            #expect(try Data(contentsOf: ComicDownloadPaths.page(folder, index)) == Data(url.utf8))
+        }
+    }
+
+    @Test func stoppedRunCannotWriteIntoRedownloadedChapter() async throws {
+        let root = folder(), gate = PageGate()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = ComicDownloadLibrary(root: root, fetcher: ComicDownloadFetcher(
+            pages: { comic, chapter, _ in ["https://img.test/\(comic.id)/\(chapter ?? "one")/0.jpg"] },
+            page: { _, _, _ in await gate.page() },
+            retry: { _, _ in nil }))
+        library.download([chapters[0]], of: comic, in: chapters)
+        let id = ComicDownload.id(comic: comic.identity, chapter: "ch1")
+        try await wait("first fetch") { gate.calls >= 1 }
+        // Delete and re-download while the first fetch is still out; it answers after the folder is recreated.
+        library.remove([id])
+        library.download([chapters[0]], of: comic, in: chapters)
+        try await wait("second fetch") { gate.calls >= 2 }
+        gate.release()
+        try await wait("cached") { library.completed.count == 1 }
+        let folder = ComicDownloadPaths.chapterFolder(root, comic: comic.identity, chapter: "ch1")
+        #expect(try Data(contentsOf: ComicDownloadPaths.page(folder, 0)) == Data("new".utf8))
+        // The stopped run's staged page is discarded with its staging folder, not left beside the chapter.
+        let comicFolder = ComicDownloadPaths.comicFolder(root, comic: comic.identity)
+        try await wait("staging discarded") {
+            ((try? FileManager.default.contentsOfDirectory(atPath: comicFolder.path)) ?? []) == [folder.lastPathComponent]
+        }
     }
 
     @Test func retryDelays() {

@@ -1,7 +1,59 @@
 import XCTest
+#if os(iOS)
+import UIKit
+#endif
 
 final class LibraryUITests: XCTestCase {
     #if os(iOS)
+    /// The shortcut pushes the same calendar as Discover, even with no series followed yet.
+    @MainActor func testWatchNowFollowingCalendarShortcut() {
+        continueAfterFailure = false
+        let app = launch("home", page: nil)
+        let shortcut = app.buttons["home.followingCalendar"]
+        XCTAssertTrue(shortcut.waitForExistence(timeout: 20))
+        shortcut.tap()
+        let calendar = app.navigationBars["追剧日历"]
+        XCTAssertTrue(calendar.waitForExistence(timeout: 10), "The calendar did not open from Watch Now")
+        calendar.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(shortcut.waitForExistence(timeout: 10), "Back did not return to Watch Now")
+    }
+
+    @MainActor func testShowHistoryDetailsWaitsForPlayOnIPhone() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
+        continueAfterFailure = false
+        let app = launch("history", page: nil, extra: ["-qaResetHistory", "1", "-qaSeedHistory", "qa-standard:1",
+                                                       "-watchPage.autoPlay", "1", "-watchPage.autoPlaySeries", "1"])
+        let card = app.buttons["history.resume.1"]
+        XCTAssertTrue(card.waitForExistence(timeout: 30))
+        card.press(forDuration: 1.2)
+        verifyShowDetailsWaitsForPlay(app)
+    }
+
+    @MainActor func testShowUpNextDetailsWaitsForPlayOnIPhone() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone)
+        continueAfterFailure = false
+        let app = launch("home", page: nil, extra: ["-qaResetHistory", "1", "-qaSeedHistory", "qa-standard:1",
+                                                    "-watchPage.autoPlay", "1", "-watchPage.autoPlaySeries", "1"])
+        let resume = app.buttons["home.upNext.resume"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 30))
+        // The cover, not the separate Resume button, owns the long-press menu.
+        resume.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0))
+            .withOffset(CGVector(dx: 0, dy: -55)).press(forDuration: 1.2)
+        verifyShowDetailsWaitsForPlay(app)
+    }
+
+    @MainActor private func verifyShowDetailsWaitsForPlay(_ app: XCUIApplication) {
+        let details = app.buttons["查看详情"]
+        XCTAssertTrue(details.waitForExistence(timeout: 5))
+        details.tap()
+        let play = app.buttons["watch.play"]
+        XCTAssertTrue(play.waitForExistence(timeout: 30), "Show Details must wait for Play even when series auto-play is enabled")
+        let position = app.staticTexts["player.qa.position"]
+        XCTAssertFalse(position.waitForExistence(timeout: 3))
+        play.tap()
+        wait(position, "value.doubleValue >= %@.doubleValue", "30")
+    }
+
     @MainActor func testHardwareKeyboardPlaybackControls() {
         continueAfterFailure = false
         let app = launch(extra: ["-qaResetHistory", "1", "-qaResetPlayerSettings", "1", "-qaStartAt", "90", "-qaPlayerControls", "0"])
@@ -36,7 +88,7 @@ final class LibraryUITests: XCTestCase {
         wait(app.staticTexts["player.qa.position"], "value.doubleValue >= %@.doubleValue", "90")
         app.typeKey(.space, modifierFlags: [])
         wait(paused, "value == %@", "true")
-        app.buttons["player.options"].tap(); app.buttons["player.skip"].tap()
+        app.buttons["player.options"].tap(); app.buttons["player.panel.skip"].tap(); app.buttons["player.skip"].tap()
         let intro = app.textFields["player.skip.intro"]
         XCTAssertTrue(intro.waitForExistence(timeout: 10))
         intro.tap()
@@ -96,21 +148,21 @@ final class LibraryUITests: XCTestCase {
         var app = launch(extra: ["-qaResetHistory", "1", "-qaResetPlayerSettings", "1", "-qaResetCache", "1", "-qaStartAt", "30"])
         wait(app.staticTexts["player.qa.danmaku"], "label == %@", "loaded")
         wait(app.staticTexts["player.qa.position"], "value != %@", "0.0")
-        options(app); app.buttons["player.skip"].tap()
+        options(app); app.buttons["player.panel.skip"].tap(); app.buttons["player.skip"].tap()
         XCTAssertTrue(app.buttons["player.skip.markIntro"].waitForExistence(timeout: 10))
         app.buttons["player.skip.markIntro"].tap(); app.buttons["player.skip.save"].tap()
         close(app)
         XCTAssertTrue(app.buttons["history.resume.1"].waitForExistence(timeout: 15)); app.terminate()
         app = launch(extra: ["-qaEpisodeName", "第 2 集"])
         wait(app.staticTexts["player.qa.danmaku"], "label == %@", "loaded")
-        options(app); app.buttons["player.skip"].tap()
+        options(app); app.buttons["player.panel.skip"].tap(); app.buttons["player.skip"].tap()
         let intro = app.textFields["player.skip.intro"]
         XCTAssertTrue(intro.waitForExistence(timeout: 10))
         XCTAssertFalse(try XCTUnwrap(intro.value as? String).isEmpty)
         app.buttons["取消"].tap(); close(app); app.terminate()
         app = launch(extra: ["-qaVideoID", "2"])
         wait(app.staticTexts["player.qa.position"], "value != %@", "0.0")
-        options(app); app.buttons["player.skip"].tap()
+        options(app); app.buttons["player.panel.skip"].tap(); app.buttons["player.skip"].tap()
         XCTAssertTrue(intro.waitForExistence(timeout: 10))
         XCTAssertEqual(intro.value as? String, intro.placeholderValue)
         app.buttons["取消"].tap(); close(app)
@@ -153,9 +205,8 @@ final class LibraryUITests: XCTestCase {
         let app = launch(extra: ["-qaResetHistory", "1", "-qaResetPlayerSettings", "1", "-qaStartAt", "35"])
         let position = app.staticTexts["player.qa.position"]
         wait(position, "value.doubleValue >= %@.doubleValue", "35")
-        options(app)
-        // A menu item keeps its label, not its identifier.
-        app.buttons["换源"].firstMatch.tap()
+        options(app); app.buttons["player.panel.source"].tap()
+        app.buttons["player.changeSource"].firstMatch.tap()
         let option = app.buttons["player.sources.option"].firstMatch
         XCTAssertTrue(option.waitForExistence(timeout: 30), "No other source was listed")
         XCTAssertTrue(option.label.contains("慢速加载"), "Unexpected source: \(option.label)")

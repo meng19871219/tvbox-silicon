@@ -85,7 +85,7 @@ public enum Feedback {
 
     /// A time later today, or a day and time.
     static func moment(_ date: Date) -> String {
-        Calendar.current.isDateInToday(date) ? date.formatted(date: .omitted, time: .shortened) : date.formatted(date: .abbreviated, time: .shortened)
+        Calendar.current.isDateInToday(date) ? date.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: L10n.locale)) : date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: L10n.locale))
     }
 
     /// Characters kept; the server cuts there too.
@@ -181,9 +181,21 @@ public enum Feedback {
     /// (0...1), then posts the message with them.
     public static func send(_ message: String, kind: Kind, attachments: [Attachment] = [], defaults: UserDefaults = .standard,
                             progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> Issue {
+        try await submit(message, kind: kind, attachments: attachments, defaults: defaults, progress: progress).issue
+    }
+
+    /// Whether this request opened an issue or was recognised as a previous message. The latter isn't proof that a
+    /// draft's current kind and attachments were sent (the duplicate hash deliberately covers only normalized text).
+    public struct Submission: Sendable {
+        public let issue: Issue
+        public let alreadySent: Bool
+    }
+
+    public static func submit(_ message: String, kind: Kind, attachments: [Attachment] = [], defaults: UserDefaults = .standard,
+                              progress: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> Submission {
         // An identical message sent again within minutes opens nothing new: it is the issue it already opened (#2322).
         if let existing = duplicate(of: message, defaults: defaults) {
-            return Issue(number: existing.number, url: existing.url, tier: existing.tier, key: existing.key)
+            return Submission(issue: Issue(number: existing.number, url: existing.url, tier: existing.tier, key: existing.key), alreadySent: true)
         }
         #if DEBUG
         // Debug builds and simulators only send with `-qaFeedback <url>` (e.g. a local `wrangler dev`).
@@ -206,12 +218,12 @@ public enum Feedback {
             meter.finished(attachment.size)
         }
         request.httpBody = try JSONEncoder().encode(payload(message, kind: kind, install: install, attachments: uploaded))
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.data(for: ServerPass.signed(request))
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200..<300:
             guard let issue = try? JSONDecoder().decode(Issue.self, from: data) else { throw Failure.failed }
             remember(issue, message: message, kind: kind, defaults: defaults)
-            return issue
+            return Submission(issue: issue, alreadySent: false)
         case 429: throw refusal(data)
         default: throw Failure.failed
         }
@@ -254,9 +266,17 @@ public enum Feedback {
     }
 
     static let sentKey = "feedbackSent"
-    static let sentLimit = 20
-    /// How many of the newest are asked about; the server answers no more.
+    /// Kept so the viewer can see everything sent from here before writing it again (#7173). Not
+    /// more: the list lives in UserDefaults, which is small on Apple TV.
+    static let sentLimit = 100
+    /// How many are asked about at once; the server answers no more in one request.
     public static let checked = 10
+    /// How many of the newest are asked about when Your Feedback opens: two requests, as when only
+    /// 20 were kept. The server takes ten requests a minute from a network, error reports included,
+    /// so older ones are asked about when the viewer opens one (`toCheck(opening:in:known:)`).
+    public static let checkedAtOpen = 20
+    /// The most asked about on opening, the older ones opened on this visit included.
+    static let checkedAtMost = 30
 
     /// Newest first.
     public static func sent(defaults: UserDefaults = .standard) -> [Sent] {
@@ -319,9 +339,56 @@ public enum Feedback {
         public var resolution: String? = nil
         /// What the sender added with Add Details, oldest first. Nil from a server from before.
         public var details: [Reply]? = nil
+
+        /// Keep unread counts based on developer replies alone, but display both sides together.
+        public var conversation: [(reply: Reply, fromSender: Bool)] {
+            let developer = replies.map { (reply: $0, fromSender: false) }
+            let sender = (details ?? []).map { (reply: $0, fromSender: true) }
+            return (developer + sender).sorted { $0.reply.date < $1.reply.date }
+        }
     }
 
-    /// The newest issues' statuses by number. Ones that are gone, or no longer feedback, are left out.
+    /// Your Feedback split by kind (#7173): Problems, Suggestions, then Other, each newest first,
+    /// as the list is kept. Kinds with nothing sent are left out.
+    public struct Group: Equatable, Identifiable, Sendable {
+        public let kind: Kind
+        public let items: [Sent]
+        public var id: Kind { kind }
+        /// How many have replies the viewer hasn't read.
+        public func unread(_ statuses: [Int: Status]) -> Int {
+            items.filter { (statuses[$0.number]?.replies.count ?? 0) > $0.seen }.count
+        }
+    }
+
+    public static func grouped(_ list: [Sent]) -> [Group] {
+        Kind.allCases.compactMap { kind in
+            let items = list.filter { $0.kind == kind }
+            return items.isEmpty ? nil : Group(kind: kind, items: items)
+        }
+    }
+
+    /// What to ask about when the page opens, or after something was sent or added: the newest
+    /// `checkedAtOpen`, then the older ones the viewer opened on this visit, newest first, up to
+    /// `checkedAtMost`.
+    public static func toCheck(_ list: [Sent], opened: Set<Int> = []) -> [Int] {
+        let newest = list.prefix(checkedAtOpen).map(\.number)
+        let older = list.dropFirst(checkedAtOpen).map(\.number).filter { opened.contains($0) }
+        return Array((newest + older).prefix(checkedAtMost))
+    }
+
+    /// Opening one that hasn't been asked about (older than `checkedAtOpen`): it and the next ones
+    /// of its kind that haven't been either, one request's worth, so the rows around it show how
+    /// they are doing too. Nothing when it is already `known` or isn't in the list.
+    public static func toCheck(opening number: Int, in list: [Sent], known: Set<Int>) -> [Int] {
+        guard !known.contains(number), let item = list.first(where: { $0.number == number }) else { return [] }
+        let sameKind = list.filter { $0.kind == item.kind }
+        let after = sameKind.drop(while: { $0.number != number }).dropFirst().map(\.number).filter { !known.contains($0) }
+        return Array(([number] + after).prefix(checked))
+    }
+
+    /// The issues' statuses by number, asked for `checked` at a time (the ones `toCheck` picks, so
+    /// older feedback still shows how it is doing, #8618, #7173). Ones that are gone, or no longer
+    /// feedback, are left out. A later batch failing keeps what the earlier ones answered.
     public static func statuses(of numbers: [Int], defaults: UserDefaults = .standard) async throws -> [Int: Status] {
         guard !numbers.isEmpty else { return [:] }
         #if DEBUG
@@ -329,11 +396,20 @@ public enum Feedback {
         #else
         let base = endpoint
         #endif
-        let issues = numbers.prefix(checked).map(String.init).joined(separator: ",")
-        let address = base.appending(path: "replies").appending(queryItems: [URLQueryItem(name: "issues", value: issues)])
-        let (data, response) = try await URLSession.shared.data(for: URLRequest(url: address, timeoutInterval: 20))
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure.failed }
-        return try statuses(data)
+        var found: [Int: Status] = [:]
+        for start in stride(from: 0, to: numbers.count, by: checked) {
+            do {
+                let issues = numbers[start..<min(start + checked, numbers.count)].map(String.init).joined(separator: ",")
+                let address = base.appending(path: "replies").appending(queryItems: [URLQueryItem(name: "issues", value: issues)])
+                let (data, response) = try await URLSession.shared.data(for: ServerPass.signed(URLRequest(url: address, timeoutInterval: 20)))
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure.failed }
+                found.merge(try statuses(data)) { first, _ in first }
+            } catch {
+                if found.isEmpty { throw error }
+                break
+            }
+        }
+        return found
     }
 
     static func statuses(_ data: Data) throws -> [Int: Status] {
@@ -344,8 +420,8 @@ public enum Feedback {
     }
 
     // MARK: Add Details
-    // The sender adds text and pictures to an issue it sent (#7234, #6980): a comment on it, posted by the server with
-    // the issue's key, which only this app was given. Pictures go up first, as a message's do.
+    // The sender adds text, pictures and videos to an issue it sent (#7234, #6980, #8800): a comment on it, posted
+    // by the server with the issue's key, which only this app was given. Attachments go up first, as a message's do.
 
     struct DetailsPayload: Encodable {
         let install, platform, app, build, key, message: String
@@ -370,7 +446,6 @@ public enum Feedback {
         let base = endpoint
         #endif
         let install = ErrorReports.shared.install
-        let pictures = pictures.filter { $0.kind == .image }
         let meter = UploadMeter(total: pictures.reduce(0) { $0 + $1.size }, report: progress)
         var uploaded: [String] = []
         for picture in pictures {
@@ -381,7 +456,7 @@ public enum Feedback {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(detailsPayload(message, issue: sent.number, key: key, install: install, attachments: uploaded))
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.data(for: ServerPass.signed(request))
         switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
         case 200..<300: return
         case 429: throw refusal(data)

@@ -31,6 +31,19 @@ public enum SourceVariables {
         NotificationCenter.default.post(name: changed, object: nil)
     }
 
+    /// `variables` without the ones kept for `configs`: a removed subscription's own values go, every
+    /// subscription's (`config` nil) and other subscriptions' stay.
+    public static func removing(_ configs: Set<String>, from variables: [SourceVariable]) -> [SourceVariable] {
+        variables.filter { $0.config.map { !configs.contains($0) } ?? true }
+    }
+
+    /// Forgets the values kept for `configs`, when there are any.
+    public static func forget(configs: Set<String>) {
+        guard !configs.isEmpty, let variables = try? load() else { return }
+        let kept = removing(configs, from: variables)
+        if kept.count != variables.count { try? save(kept) }
+    }
+
     /// What a source of the subscription at `config` gets: every subscription's values, then its own over them.
     public static func values(for config: String, in variables: [SourceVariable]) -> [String: String] {
         var values: [String: String] = [:]
@@ -44,6 +57,47 @@ public enum SourceVariables {
         !key.isEmpty && key.count <= 64 && key.unicodeScalars.allSatisfy {
             ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || "_-.".unicodeScalars.contains($0)
         }
+    }
+
+    /// Clean a pasted credential in the variable editor, not the vault: sync and removing subscriptions
+    /// must keep untouched values byte for byte. Other ENV values may be arbitrary source-specific text.
+    public static func cleanValue(_ input: String, forKey key: String) -> String {
+        let name = key.lowercased()
+        let pieces = name.split(whereSeparator: { "_-.".contains($0) })
+        let isCookie = pieces.contains("cookie") || name.hasSuffix("cookie") || name.hasSuffix("cookies")
+        let isCredential = name.hasSuffix("token") || pieces.contains("key") || name.hasSuffix("apikey")
+        guard isCookie || isCredential else { return input.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        let punctuation: Set<Character> = ["；", ";", "。", ".", "，", ","]
+        let quotes: [Character: Character] = ["\"": "\"", "'": "'", "“": "”", "‘": "’"]
+
+        func cleanEdges(_ raw: String) -> String {
+            var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Punctuation can sit outside a quote pair or just inside it.
+            while !value.isEmpty {
+                if let last = value.last, punctuation.contains(last) {
+                    value.removeLast()
+                } else if value.count >= 2, let first = value.first, quotes[first] == value.last {
+                    value.removeFirst()
+                    value.removeLast()
+                } else {
+                    break
+                }
+                value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return value
+        }
+
+        let value = cleanEdges(input)
+        // A Cookie header's token= or key= is a cookie name, not an assignment to the ENV variable.
+        guard !isCookie else { return value }
+        for prefix in ["token=", "key="] where value.lowercased().hasPrefix(prefix) {
+            let payload = cleanEdges(String(value.dropFirst(prefix.count)))
+            // A multi-part credential/cookie must keep its assignments, spacing and separators.
+            guard !payload.contains(where: { $0.isWhitespace || $0 == ";" || $0 == "；" }) else { return value }
+            return payload
+        }
+        return value
     }
 
     /// A value to show in a list, on one line: only its start, never the whole sign-in.

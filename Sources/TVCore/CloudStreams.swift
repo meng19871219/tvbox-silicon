@@ -18,11 +18,18 @@ public enum CloudStreams {
         public let name: String
         /// Headers made afresh for every request, for a server that signs each one with the time (飞牛影视's `Authx`).
         public let freshHeaders: (@Sendable (URL) -> [String: String])?
+        /// Connections the drive serves at once across all its links, when it refuses more with 403 (115 serves
+        /// two). Readers that open many links at once — a comic library's covers — queue behind this.
+        public let maxConnections: Int?
         public init(url: URL, headers: [String: String], length: Int, name: String,
-                    freshHeaders: (@Sendable (URL) -> [String: String])? = nil) {
+                    freshHeaders: (@Sendable (URL) -> [String: String])? = nil, maxConnections: Int? = nil) {
             self.url = url; self.headers = headers; self.length = length; self.name = name; self.freshHeaders = freshHeaders
+            self.maxConnections = maxConnections
         }
     }
+
+    /// Connections a drive file is read ahead on unless its source wants fewer.
+    public static let usualConnections = CloudByteStream.parallel
 
     /// A playable address for `source`. `refresh` resolves the file again when its CDN link expires. `parallel` caps
     /// the connections it reads ahead on; a proxy that downloads each request with its own threads wants one.
@@ -35,6 +42,11 @@ public enum CloudStreams {
     static func register(_ source: Source, session: URLSession, parallel: Int = CloudByteStream.parallel,
                          renewal: (@Sendable () async -> Source?)? = nil, refresh: @escaping @Sendable () async -> Source?) -> URL {
         CloudStreamStore.shared.add(CloudByteStream(source: source, session: session, parallel: parallel, refresh: refresh, renewal: renewal))
+    }
+
+    /// A drive already sending the whole file in response to its first range (#8398).
+    static func register(_ source: Source, spool: RelaySpool) -> URL {
+        CloudStreamStore.shared.add(CloudByteStream(source: source, parallel: 1, spool: spool, refresh: { nil }))
     }
 
     /// Whether `url` plays a drive's transcoded copy rather than the file (Quark and UC give free accounts no large
@@ -58,9 +70,11 @@ public enum CloudStreams {
         public var refused: Bool
         /// Why, in the viewer's words ("download size limit"), when the drive's answer says so.
         public var reason: String?
+        /// The drive sent the original too slowly to play (`SlowOriginal`).
+        public var tooSlow: Bool
 
-        public init(drive: String, refused: Bool, reason: String? = nil) {
-            self.drive = drive; self.refused = refused; self.reason = reason
+        public init(drive: String, refused: Bool, reason: String? = nil, tooSlow: Bool = false) {
+            self.drive = drive; self.refused = refused; self.reason = reason; self.tooSlow = tooSlow
         }
 
         /// The drive's refusal (`TVError.unsupported`'s text, e.g. "Quark: download file size limit[<file>]") as a copy.
@@ -77,6 +91,7 @@ public enum CloudStreams {
 
         /// Said once as the copy starts: "Quark only gave its transcoded copy: it refused the original (download size limit)."
         public var notice: String {
+            if tooSlow { return L10n.text("%@ sends the original too slowly to play, so its transcoded copy plays instead.", drive) }
             guard refused else { return L10n.text("%@ plays its transcoded copy, not the original file.", drive) }
             if let reason { return L10n.text("%@ only gave its transcoded copy: it refused the original (%@).", drive, reason) }
             return L10n.text("%@ only gave its transcoded copy: it refused the original.", drive)
@@ -84,6 +99,7 @@ public enum CloudStreams {
 
         /// The line in the info panel: "Transcoded copy · original refused (download size limit)".
         public var summary: String {
+            if tooSlow { return L10n.text("Transcoded copy · original too slow") }
             guard refused else { return L10n.text("Transcoded copy, not the original") }
             if let reason { return L10n.text("Transcoded copy · original refused (%@)", reason) }
             return L10n.text("Transcoded copy · original refused")
@@ -160,11 +176,18 @@ public enum CloudStreams {
     }
 
     /// Whether the file is one AVFoundation can't open but `Remux` can (MKV, AVI, FLV, disc images, a Blu-ray's M2TS
-    /// with its 192-byte packets, ...), judged from its first bytes. False when they can't be read: the player reports
+    /// with its 192-byte packets, ...), judged from its first bytes. MPEG-TS too, whatever its name says: AVPlayer reads it
+    /// only inside HLS, and gave up on one named .mp4 after 13 s (#9958). False when they can't be read: the player reports
     /// network failures itself.
     public static func needsRemux(_ url: URL) async -> Bool {
         guard let stream = CloudStreamStore.shared.stream(url), let head = await stream.head() else { return false }
-        return MediaSniff.kind(head) == .repackage
+        return [.repackage, .transportStream].contains(MediaSniff.kind(head))
+    }
+
+    /// Whether the file is MPEG-TS, by its first bytes.
+    public static func isTransportStream(_ url: URL) async -> Bool {
+        guard let stream = CloudStreamStore.shared.stream(url), let head = await stream.head() else { return false }
+        return MediaSniff.kind(head) == .transportStream
     }
 
     /// The file's bytes for `Remux`, exactly as stored.
@@ -173,6 +196,17 @@ public enum CloudStreams {
         await stream.keepSampleEntries()
         return CloudRemuxSource(stream: stream)
     }
+
+    /// The bytes of a stream that holds an MP4 (by its first bytes), for the repackager; nil for anything else. Read as an
+    /// MKV is, on the stream's own connections: through one connection of its own, an MP4's index alone took up to 48 s
+    /// from a drive that caps each connection (#8096). Closing it leaves the stream open until `adopt`.
+    public static func mp4Source(for url: URL) async -> SharedRemuxSource? {
+        guard let stream = CloudStreamStore.shared.stream(url), let head = await stream.head(), Remux.isMP4(head) else { return nil }
+        return await remuxSource(for: url).map(SharedRemuxSource.init)
+    }
+
+    /// AVPlayer reads the stream after all, as repackaging it didn't work out: its sample entries are retagged again.
+    public static func playsAsItIs(_ url: URL) async { await CloudStreamStore.shared.stream(url)?.retagSampleEntries() }
 
     /// The file a stream reads and the headers its CDN wants, for a download, which reads it itself.
     public static func source(for url: URL) async -> Source? {
@@ -184,6 +218,12 @@ public enum CloudStreams {
     public static func setDuration(_ seconds: Double, for url: URL) {
         guard let stream = CloudStreamStore.shared.stream(url) else { return }
         Task { await stream.setDuration(seconds) }
+    }
+
+    /// Lets go of the chunks behind the player, and any it jumped away from, in every open stream. Those ahead stay.
+    /// For a paused video in an app that has left the screen, which iOS ends sooner the more memory it holds.
+    public static func releasePlayed() async {
+        for stream in CloudStreamStore.shared.all { await stream.releasePlayed() }
     }
 
     public static func stop(_ url: URL) {
@@ -331,6 +371,7 @@ private final class CloudStreamStore: @unchecked Sendable {
     static let shared = CloudStreamStore()
     private let lock = NSLock()
     private var streams: [URL: CloudByteStream] = [:]
+    /// The streams' addresses, the one used longest ago first. Three are kept.
     private var order: [URL] = []
     /// Preview addresses (`CloudStreams.previewAsset`) and the stream address each reads.
     private var previews: [URL: URL] = [:]
@@ -350,7 +391,19 @@ private final class CloudStreamStore: @unchecked Sendable {
         for (old, stream) in retired { CloudResourceLoader.shared.cancel(old); if let stream { Task { await stream.clear() } } }
         return url
     }
-    func stream(_ url: URL) -> CloudByteStream? { lock.withLock { streams[url] ?? previews[url].flatMap { streams[$0] } } }
+    /// The stream at `url`, which counts as used: the player asks for the one it plays all the time. By age alone, three
+    /// files opened after it (episodes cached ahead, songs) took its place, and opening it again after a dropped
+    /// connection failed with "unsupported URL" (-1002).
+    func stream(_ url: URL) -> CloudByteStream? {
+        lock.withLock {
+            let address = previews[url] ?? url
+            guard let stream = streams[address] else { return nil }
+            if order.last != address, let index = order.firstIndex(of: address) { order.append(order.remove(at: index)) }
+            return stream
+        }
+    }
+
+    var all: [CloudByteStream] { lock.withLock { Array(streams.values) } }
 
     /// A new preview address for the stream at `url`, nil when there is none.
     func preview(of url: URL) -> URL? {
@@ -386,6 +439,7 @@ actor CloudByteStream {
     nonisolated let bufferedAhead = OSAllocatedUnfairLock<Double>(initialState: 0)
     private var lastReadEnd: Int?
     private var source: CloudStreams.Source
+    private var spool: RelaySpool?
     private let refresh: @Sendable () async -> CloudStreams.Source?
     /// The episode resolved again, when `refresh` gives no new link (`CloudStreams.register`).
     private let renewal: (@Sendable () async -> CloudStreams.Source?)?
@@ -468,6 +522,7 @@ actor CloudByteStream {
     private var sinceRefusal = 0
     /// Whether `playableSampleEntries` retags the bytes: for AVPlayer's own MP4 reading, not for `Remux`.
     private var rewritesSampleEntries: Bool
+    private let retagsForPlayer: Bool
     /// When the stream opened or the player jumped elsewhere, until the reader has a few seconds of bytes ahead: it
     /// reads on up to `ceiling` connections, and the chunks it starts come in pieces on several at once. Then it drops
     /// back to `connections`. The picture comes sooner; a steady stream stays kind to the drive. Not for a stream held
@@ -476,15 +531,20 @@ actor CloudByteStream {
     private let burstable: Bool
     /// Connections the pieces of chunks use besides each chunk's own.
     private var pieceConnections = 0
+    /// Requests out on the network now, chunks' and pieces': sent and not yet over. A chunk that was refused and waits to
+    /// ask again is not one, so this is what the drive counts.
+    private var onWire = 0
 
     init(source: CloudStreams.Source, session: URLSession = CloudByteStream.session, parallel: Int = CloudByteStream.parallel,
-         rewritesSampleEntries: Bool = true, refresh: @escaping @Sendable () async -> CloudStreams.Source?,
+         rewritesSampleEntries: Bool = true, spool: RelaySpool? = nil, refresh: @escaping @Sendable () async -> CloudStreams.Source?,
          renewal: (@Sendable () async -> CloudStreams.Source?)? = nil) {
         self.source = source; self.session = session; self.refresh = refresh; self.renewal = renewal; host = source.url.host()
+        self.spool = spool
         connections = max(1, parallel)
         mostConnections = connections
         ceiling = connections > 1 ? max(connections, CloudDevice.maxConnections) : 1
         self.rewritesSampleEntries = rewritesSampleEntries
+        retagsForPlayer = rewritesSampleEntries
         sourceLength = source.length
         burstable = parallel >= CloudByteStream.parallel
         burst = burstable ? Date() : nil
@@ -497,6 +557,9 @@ actor CloudByteStream {
 
     func contentType() async throws -> String {
         if let type { return type }
+        // A zero-byte file (an interrupted upload, a save that left a shell) has no first chunk to read:
+        // asking for one built the range 0...-1 in `download` and crashed the app instead of saying so.
+        guard source.length > 0 else { throw TVError.unsupported(L10n.text("This file is empty.")) }
         // Its first bytes say what it is: no need to wait for the rest of the chunk.
         let head = try await arrived(0, past: 4095)
         fetchIndexEarly()
@@ -533,6 +596,13 @@ actor CloudByteStream {
     func keepSampleEntries() {
         guard rewritesSampleEntries else { return }
         rewritesSampleEntries = false
+        cache.removeAll(); recent.removeAll(); disk?.removeAll()
+    }
+
+    /// Undoes `keepSampleEntries`, for a stream that began by retagging them.
+    func retagSampleEntries() {
+        guard retagsForPlayer, !rewritesSampleEntries else { return }
+        rewritesSampleEntries = true
         cache.removeAll(); recent.removeAll(); disk?.removeAll()
     }
 
@@ -622,6 +692,27 @@ actor CloudByteStream {
         while recent.count > limit { cache[recent.removeFirst()] = nil }
     }
 
+    /// Drops the chunks in memory no reader is on or coming to. The two behind each reader stay, as do the file's first
+    /// chunk and its index, which the player may ask for again.
+    func releasePlayed() {
+        guard !readers.isEmpty else { return }
+        // A step back leaves `readers` where they were: the last read says where the player is then.
+        let places = readers + (lastReadEnd.map { [$0 / Self.chunkSize] } ?? [])
+        let index = indexBytes.map { $0.lowerBound / Self.chunkSize...max($0.lowerBound, $0.upperBound - 1) / Self.chunkSize }
+        let kept = recent.filter { chunk in
+            chunk == 0 || chunk == chunks - 1 || index?.contains(chunk) == true || waiting[chunk] != nil
+                || places.contains { chunk >= $0 - 2 && chunk <= $0 + readAheadChunks + 1 }
+        }
+        guard kept.count < recent.count else { return }
+        Diagnostics.shared.record(.info, "cloud.stream", "released \(recent.count - kept.count) of \(recent.count) chunks in the background")
+        let keep = Set(kept)
+        cache = cache.filter { keep.contains($0.key) }
+        recent = kept
+    }
+
+    /// The chunks in memory, for tests.
+    var chunksInMemory: Set<Int> { Set(cache.keys) }
+
     /// Chunks kept in memory beside a disk window: the one each reader (video, audio) is on and the next.
     static let diskBackedChunks = 6
 
@@ -705,6 +796,8 @@ actor CloudByteStream {
         task.delegate = CloudFetch(sink)
         var bytes = Data(), status = 0, flowing = false
         bytes.reserveCapacity(range.count)
+        onWire += 1
+        defer { onWire -= 1 }
         await withTaskCancellationHandler {
             task.resume()
             for await event in events {
@@ -775,6 +868,19 @@ actor CloudByteStream {
         try await Task.sleep(for: .seconds(until.timeIntervalSinceNow))
     }
 
+    private func finishChunk(_ index: Int) -> Data {
+        let bytes = partial[index]?.bytes ?? Data()
+        partial[index] = nil
+        let playable = rewritesSampleEntries ? CloudStreams.playableSampleEntries(bytes) : bytes
+        // Buffer Ahead: on disk, and in memory only while a read waits for it (`keep`), so memory holds less
+        // than it does without Buffer Ahead.
+        let reading = (lastReadEnd ?? 0) / Self.chunkSize
+        let onDisk = disk?.write(index, playable, reading: reading) ?? false
+        if !onDisk || waiting[index, default: 0] > 0 { keep(index, playable) }
+        updateBufferedAhead()
+        return playable
+    }
+
     /// Chunk `index`, its bytes kept in `partial` as they arrive for reads that want them before the rest.
     private func download(_ index: Int) async throws -> Data {
         let id = UUID()
@@ -787,6 +893,24 @@ actor CloudByteStream {
             wake(index)
         }
         let first = index * Self.chunkSize, last = min(source.length, first + Self.chunkSize) - 1
+        if let spool {
+            // The same bounded copy the player uses for a server without byte ranges. A seek waits
+            // for the copy to reach it, and a seek back reads the bytes already on disk.
+            var offset = Int64(first)
+            while offset <= last {
+                let written = try await spool.wait(beyond: offset)
+                try Task.checkCancellation()
+                let end = min(written, Int64(last + 1))
+                let bytes = try spool.read(offset...(end - 1))
+                guard !bytes.isEmpty else { throw TVError.http(416) }
+                partial[index]?.bytes.append(bytes)
+                firstBytes = firstBytes ?? Date()
+                counter.add(max(0, Int(written - counter.value)))
+                wake(index)
+                offset += Int64(bytes.count)
+            }
+            return finishChunk(index)
+        }
         var attempt = 0, cut = 0, refusals = 0
         // Dropped connections and a server's passing errors (502, 504...) are tried again, a little later each time.
         var transient = Backoff(base: Self.retryBase, ceiling: 4, attempts: 4)
@@ -810,12 +934,20 @@ actor CloudByteStream {
                 let task = session.dataTask(with: request)
                 task.delegate = CloudFetch(sink)
                 var status = 0, end: Int?, body = Data(), failure: Error?, flowing = false, rejected = false
+                // What an answer that isn't the bytes asked for says it is: a page, or the whole file (Guangya's CDN, 12-22).
+                var kind = "-"
+                // The requests out with this one, itself included: what the drive saw when it answered.
+                onWire += 1
+                let open = onWire
+                var offWire = false
+                defer { if !offWire { onWire -= 1 } }
                 try await withTaskCancellationHandler {
                     task.resume()
                     for await event in events {
                         switch event {
                         case .response(let response):
                             status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                            kind = "type=\(response.mimeType ?? "-") answered=\(response.expectedContentLength) file=\(source.length)"
                             let range = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range")?.firstMatch(of: /^bytes (\d+)-(\d+)\/(\d+|\*)$/)
                             end = range.flatMap { Int($0.2) }
                             flowing = status == 206 && range.flatMap { Int($0.1) } == from && (end ?? .max) <= stop
@@ -840,14 +972,18 @@ actor CloudByteStream {
                     }
                     try Task.checkCancellation()
                 } onCancel: { task.cancel() }
+                onWire -= 1; offWire = true
                 if let failure, !rejected { throw failure }  // our own cancel of a rejected answer isn't a failure
                 // The signed address expired, or the drive wants a fresh session: resolve once more.
                 if [401, 403, 404, 410].contains(status), attempt <= 2, await renew() { continue }
                 // 115 answers 403 to connections past a few at once on a link it is serving (issue #312). Failing the
                 // read made FFmpeg lose its place in the file: read on fewer connections and ask again.
-                if [403, 429, 503].contains(status), served, refusals < 6 {
-                    refusals += 1
-                    refused(index, status: status, body: body)
+                // While the others still receive, the drive is only full: this one waits for its turn. Counted as failures,
+                // ten refusals in 13 s ended the piece the video needed while pieces further on arrived (#9958).
+                let full = onWire > 0 && Date().timeIntervalSince(lastArrival) < 2
+                if [403, 429, 503].contains(status), served, refusals < 6 || full {
+                    refusals = min(refusals + 1, 6)
+                    refused(index, status: status, body: body, open: open)
                     try await Task.sleep(for: .milliseconds(250 * refusals))
                     continue
                 }
@@ -867,7 +1003,7 @@ actor CloudByteStream {
                         try await Task.sleep(for: .milliseconds(300 * cut))
                         continue
                     }
-                    Diagnostics.shared.record(streak.count == 0 ? .error : .debug, "cloud.stream", "chunk=\(index) status=\(status) bytes=\(got)")
+                    Diagnostics.shared.record(streak.count == 0 ? .error : .debug, "cloud.stream", "chunk=\(index) status=\(status) bytes=\(got) \(kind)")
                     throw TVError.http(status == 200 ? 416 : status)
                 }
                 rate.bytes += got - (from - first); growth.bytes += got - (from - first)
@@ -895,16 +1031,7 @@ actor CloudByteStream {
                     sinceRefusal += 1
                     if sinceRefusal >= Self.probeAfter { connections += 1; sinceRefusal = 0 }
                 }
-                let bytes = partial[index]?.bytes ?? Data()
-                partial[index] = nil
-                let playable = rewritesSampleEntries ? CloudStreams.playableSampleEntries(bytes) : bytes
-                // Buffer Ahead: on disk, and in memory only while a read waits for it (`keep`), so memory holds less
-                // than it does without Buffer Ahead.
-                let reading = (lastReadEnd ?? 0) / Self.chunkSize
-                let onDisk = disk?.write(index, playable, reading: reading) ?? false
-                if !onDisk || waiting[index, default: 0] > 0 { keep(index, playable) }
-                updateBufferedAhead()
-                return playable
+                return finishChunk(index)
             } catch let error as URLError where error.code != .cancelled && (attempt < 3 || TransientRetry.isTransient(error)) {
                 // A loopback proxy (a CatPawOpen bundle's) refuses once iOS took back the suspended app's sockets, and
                 // listens again on a new port: ask where (#485). Only a new address is tried at once, and only in the
@@ -919,9 +1046,12 @@ actor CloudByteStream {
         }
     }
 
-    /// The drive refused chunk `index` while others were being read: read ahead on no more than those.
-    private func refused(_ index: Int, status: Int, body: Data) {
-        connections = max(1, min(connections - 1, inflight.count - 1))
+    /// The drive refused chunk `index` when it was one of `open` requests out at once: read ahead on no more than the
+    /// others. Requests that went out together are refused together, and each said only that `open` was too many: one
+    /// fewer for every refusal took a burst of four refused with "115 pmt 4-2" down to one connection, at half the
+    /// speed of the two the drive serves (#7306). Nor do chunks still waiting to ask again count: they aren't out.
+    private func refused(_ index: Int, status: Int, body: Data, open: Int) {
+        connections = max(1, min(connections, open - 1))
         burst = nil
         sinceRefusal = 0
         refusedEver = true; trial = nil
@@ -947,7 +1077,7 @@ actor CloudByteStream {
     /// (`BufferAheadDisk`'s cap, its free space) shortens the reach. Once per stream; nothing on Automatic.
     func openDisk(seconds: Double) {
         BufferAheadDisk.shared.sweep()
-        guard disk == nil, seconds > 0, let bytesPerSecond else { return }
+        guard spool == nil, disk == nil, seconds > 0, let bytesPerSecond else { return }
         let ahead = BufferAhead.units(seconds: seconds, bytesPerSecond: bytesPerSecond, unit: Self.chunkSize)
         // No more slots than the file has chunks; no disk at all when memory already reaches that far.
         let wanted = min(chunks, ahead + max(4, ahead / 4))
@@ -962,6 +1092,8 @@ actor CloudByteStream {
     var diskSeconds: Double { bytesPerSecond.map { Double(diskAhead * Self.chunkSize) / $0 } ?? 0 }
     /// For tests: chunks held in memory, and on disk.
     var memoryChunkCount: Int { cache.count }
+    /// For tests: the connections the stream reads ahead on now.
+    var readingConnections: Int { connections }
     var diskChunkCount: Int { disk?.count ?? 0 }
 
     /// Every few seconds: if reading flat out on all the connections still brings in less than twice what playback eats,
@@ -1088,6 +1220,7 @@ actor CloudByteStream {
         for task in inflight.values { task.cancel() }
         inflight.removeAll(); cache.removeAll(); recent.removeAll(); readers.removeAll(); waiting.removeAll(); partial.removeAll()
         // The video stopped: its buffer's file goes now, not when the stream is let go.
+        spool?.close(); spool = nil
         disk?.close(); disk = nil; diskAhead = 0
         lastReadEnd = nil
         bufferedAhead.withLock { $0 = 0 }

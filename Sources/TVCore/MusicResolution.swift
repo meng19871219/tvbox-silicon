@@ -31,23 +31,36 @@ public struct MusicProber: Sendable {
         }
         let total = Self.totalLength(response)
         var result = Self.sniff(response.body, totalLength: total)
+        // A music server's transcode streams with no length in its header; the server lists it (#8264).
+        if result?.duration == nil, let stated = stream.statedDuration, stated > 0 { result?.duration = stated }
         let settled = result.map { $0.format.codec != .unknown && $0.duration != nil } ?? false
         if !settled, let inspector {
             let left = Self.timeout - Date().timeIntervalSince(start)
-            if left > 0.3, let deep = try? await MusicHTTP.withTimeout(left, { try await inspector(stream) }) {
-                if var header = result {
-                    if header.format.codec == .unknown { header.format = deep.format }
-                    header.format.sampleRate = header.format.sampleRate ?? deep.format.sampleRate
-                    header.format.bitDepth = header.format.bitDepth ?? deep.format.bitDepth
-                    header.duration = header.duration ?? deep.duration
-                    header.evidence.formUnion(deep.evidence)
-                    result = header
-                } else {
-                    result = deep
-                }
+            if left > 0.3 {
+                do {
+                    let deep = try await MusicHTTP.withTimeout(left) { try await inspector(stream) }
+                    if var header = result {
+                        if header.format.codec == .unknown { header.format = deep.format }
+                        header.format.sampleRate = header.format.sampleRate ?? deep.format.sampleRate
+                        header.format.bitDepth = header.format.bitDepth ?? deep.format.bitDepth
+                        header.duration = header.duration ?? deep.duration
+                        header.evidence.formUnion(deep.evidence)
+                        result = header
+                    } else {
+                        result = deep
+                    }
+                } catch let error as MusicProviderError {
+                    // The decoder saying "not playable" is evidence too: a playlist whose segments this device
+                    // can't play must not pass on its text alone. A timeout or a network failure leaves the
+                    // playlist evidence standing, as it did the header's.
+                    if case .unsupportedFormat = error, result?.format.codec == .unknown { throw error }
+                } catch {}
             }
         }
-        guard var result, result.format.codec != .unknown else {
+        // An unnamed codec passes only on evidence the device can play the stream anyway: an HLS media
+        // playlist read as text, or the decoder's own playable verdict. A header alone naming no codec
+        // (an unfamiliar MP4 entry the decoder never confirmed) is still turned away.
+        guard var result, result.format.codec != .unknown || !result.evidence.isDisjoint(with: [.playlist, .decoder]) else {
             throw MusicProviderError.unsupportedFormat("unrecognized audio header")
         }
         result.byteLength = total
@@ -80,6 +93,7 @@ public struct MusicProber: Sendable {
             let size = Int(bytes[6] & 0x7F) << 21 | Int(bytes[7] & 0x7F) << 14 | Int(bytes[8] & 0x7F) << 7 | Int(bytes[9] & 0x7F)
             offset = 10 + size + (bytes[5] & 0x10 != 0 ? 10 : 0)
         }
+        if offset == 0, let playlist = hlsPlaylist(data) { return playlist }
         guard bytes.count >= offset + 4 else { return nil }
         if bytes[offset..<offset + 4] == [0x66, 0x4C, 0x61, 0x43] { return flac(bytes, at: offset + 4) }
         if offset == 0, bytes.count >= 12, bytes[0..<4] == [0x52, 0x49, 0x46, 0x46], bytes[8..<12] == [0x57, 0x41, 0x56, 0x45] { return wav(bytes) }
@@ -88,6 +102,39 @@ public struct MusicProber: Sendable {
             return mp4(bytes)
         }
         return mpeg(bytes, at: offset, totalLength: totalLength)
+    }
+
+    /// An HLS media playlist read as text: its segments and their lengths. A multivariant playlist stays
+    /// with the decoder, whose variants name the codec (#6981); a media playlist has no variants and lists
+    /// no tracks before it plays, so the playlist itself is the evidence and a music extension returning
+    /// one was turned away as an unsupported format. The codec stays unknown — a .ts segment is usually
+    /// AAC but need not be, and segment names are not evidence — so the label reads "Quality to be
+    /// confirmed" and lossless-only still turns it away. The duration is the EXTINF sum only when the
+    /// list ends in the bytes read (#EXT-X-ENDLIST): a live or truncated list's sum is a window, not
+    /// the song, and its length stays unknown.
+    static func hlsPlaylist(_ data: Data) -> MusicProbeResult? {
+        // The magic first, so binary headers never pay for a text decode.
+        let magic = Data("#EXTM3U".utf8)
+        guard data.starts(with: magic) || data.starts(with: Data([0xEF, 0xBB, 0xBF]) + magic),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        var lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        if lines.first?.hasPrefix("\u{FEFF}") == true { lines[0] = String(lines[0].dropFirst()) }
+        guard lines.first == "#EXTM3U", !lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF") }) else { return nil }
+        var seconds = 0.0, lengths = 0, segments = 0, ended = false, lengthsKnown = true
+        for line in lines.dropFirst() {
+            if line.hasPrefix("#EXTINF:") {
+                lengths += 1
+                let value = Double(line.dropFirst("#EXTINF:".count).prefix { $0 != "," }.trimmingCharacters(in: .whitespaces))
+                if let value, value > 0, value.isFinite { seconds += value } else { lengthsKnown = false }
+            } else if line == "#EXT-X-ENDLIST" {
+                ended = true
+            } else if !line.isEmpty, !line.hasPrefix("#") {
+                segments += 1
+            }
+        }
+        guard lengths > 0, segments > 0 else { return nil }
+        return MusicProbeResult(format: MusicAudioFormat(codec: .unknown),
+                                duration: ended && lengthsKnown && seconds > 0 ? seconds : nil, evidence: [.playlist])
     }
 
     /// A fast-start M4A already holds its audio description and length in the prefix just read. Opening the same
@@ -268,7 +315,13 @@ public enum AVFoundationMusicInspector {
             if let codec = try? await variantCodec(of: asset) {
                 return MusicProbeResult(format: MusicAudioFormat(codec: codec), duration: seconds, evidence: [.decoder])
             }
-            throw MusicProviderError.unsupportedFormat("no audio track")
+            // A media playlist has no variants, and a multivariant one may name no known codec; either way
+            // the decoder just said it can play this. Name no codec rather than guess one. A file with a
+            // picture and no sound is still no song.
+            if let video = try? await asset.loadTracks(withMediaType: .video), !video.isEmpty {
+                throw MusicProviderError.unsupportedFormat("no audio track")
+            }
+            return MusicProbeResult(format: MusicAudioFormat(codec: .unknown), duration: seconds, evidence: [.decoder])
         }
         let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
         let codec = Self.codec(CMFormatDescriptionGetMediaSubType(description))
@@ -417,6 +470,8 @@ public struct MusicResolver: Sendable {
         }
         let spiders = preferences.enabled(.spider) ? MusicSpiders.shared.all.compactMap { MusicSpiderProvider(only: $0.id) } : []
         list += spiders
+        // Each music server the listener left on, for catalog songs it has too (#8264).
+        list += MusicServerLibrary.shared.servers.map(\.id).filter { preferences.enabled(.server($0)) }.map { MusicServerProvider(serverID: $0) }
         self.init(providers: list, prober: MusicProber(transport: transport), health: health,
                   companions: MusicCompanionFinder(catalogs: MusicSearchModel.defaultCatalogs(transport: transport, health: health)
                                                    + (spiders.isEmpty ? [] : [MusicSpiderCatalog()])))
@@ -429,7 +484,9 @@ public struct MusicResolver: Sendable {
     public func candidates(for track: MusicTrack) -> [MusicCandidate] {
         let listed = routes.order.compactMap { route -> MusicCandidate? in
             let platform = route.platform, provider = route.provider
-            guard let songID = track.ids[platform], let resolver = providers[provider], resolver.platforms.contains(platform),
+            // A music server looks a catalog song up by its title and artist, under the song's own ID (#8264).
+            guard let songID = platform == .server ? track.serverLookupID : track.ids[platform], let resolver = providers[provider],
+                  resolver.platforms.contains(platform),
                   resolver.serves(songID, platform: platform),
                   !ownSongsOnly.contains(provider) || track.id == platform.rawValue + ":" + songID else { return nil }
             return MusicCandidate(platform: platform, songID: songID, provider: provider)
@@ -485,7 +542,7 @@ public struct MusicResolver: Sendable {
         }) {
             lookedFirst = true
             let timeout = min(6, deadline.timeIntervalSinceNow - 1.5)
-            if timeout >= 0.5, let more = await companions.find(track, timeout: timeout), more.ids.count > track.ids.count {
+            if timeout >= 0.5, let more = await companions.find(track, timeout: timeout, byName: true), more.ids.count > track.ids.count {
                 current = more
                 (queue, cooling) = await pending(for: more, asked: excluding)
             }
@@ -589,25 +646,30 @@ public struct MusicResolver: Sendable {
                         attempts.append(MusicAttempt(candidate: candidate, outcome: .playable(probe), seconds: seconds))
                         let item = Found(candidate: candidate, stream: stream, probe: probe, order: rank(candidate))
                         found.append(item)
-                        if wanted(item), settleBy == nil, running.values.contains(where: { rank($0) < item.order }) {
-                            settleBy = Date().addingTimeInterval(Self.grace)
-                            tick(after: Self.grace)
-                        }
                     case .failure(let error):
                         attempts.append(MusicAttempt(candidate: candidate, outcome: .failed(error), seconds: seconds))
                     }
                     launch(force: true)
                 }
                 if let best = best() {
-                    let higher = running.values.contains { rank($0) < best.order } || queue.contains { rank($0) < best.order && !cooling.contains($0) }
+                    var higher = running.values.contains { rank($0) < best.order } || queue.contains { rank($0) < best.order && !cooling.contains($0) }
+                    // A higher source may still need the song's catalog ID. Give it the same grace (#7946).
+                    if lookupPending, await hasReadyMissingCatalog(for: current, before: best.candidate.provider) {
+                        looked.open()
+                        higher = true
+                    }
                     if !higher || settleBy.map({ Date() >= $0 }) == true || deadline.timeIntervalSinceNow <= 0.5 {
                         group.cancelAll()
                         return best
                     }
+                    if settleBy == nil {
+                        settleBy = Date().addingTimeInterval(Self.grace)
+                        tick(after: Self.grace)
+                    }
                     if let next = queue.first, rank(next) < best.order { launch(force: true) }
-                } else {
-                    launch(force: false)
+                    continue
                 }
+                launch(force: false)
                 guard running.isEmpty else { continue }
                 if launch(force: true) { continue }
                 // Nothing left to ask: the lookup, when it hasn't started, starts now; otherwise the best found plays.
@@ -621,13 +683,25 @@ public struct MusicResolver: Sendable {
         // The sources not asked, or cancelled once one played, in the play order: recovery moves to them.
         let untried = sorted(Array(running.values) + queue).filter { !asked.contains($0.id) }
         if let winner {
-            return selection(current, winner, degraded: preference.wantsLossless && !winner.probe.format.isLossless, attempts: attempts, untried: untried)
+            return selection(current, winner, preference: preference, attempts: attempts, untried: untried)
         }
         for candidate in untried {
             attempts.append(MusicAttempt(candidate: candidate, outcome: .skipped(found.isEmpty ? .timeout : .cancelled), seconds: 0))
         }
         let usable = Self.usable(found, for: preference)
         guard let best = usable.min(by: { Self.better($0, than: $1, preference: preference) }) else {
+            // A song only its own source lists, which had no stream for it, and with nothing but its title and artist to
+            // find it by: another source's copy of that name plays rather than the next song (#9543).
+            if found.isEmpty, current.matchesOnlyByName, let companions, !Task.isCancelled,
+               let more = await companions.find(current, byName: true), more.ids.count > current.ids.count {
+                var rest = self
+                rest.budget = max(8, deadline.timeIntervalSinceNow)
+                if var choice = try? await rest.select(more, preference: preference, excluding: asked.union(attempts.map(\.candidate.id)),
+                                                       cache: cache, hedgeSlowLX: hedgeSlowLX) {
+                    choice.attempts = attempts + choice.attempts
+                    return choice
+                }
+            }
             onAttempts?(attempts)
             if !found.isEmpty { throw MusicProviderError.notLossless }
             let failures = attempts.compactMap { attempt -> MusicProviderError? in
@@ -640,13 +714,15 @@ public struct MusicResolver: Sendable {
             if !channelsListed { throw MusicProviderError.noChannels }
             throw Self.summary(failures, budgetSpent: !untried.isEmpty)
         }
-        return selection(current, best, degraded: preference.wantsLossless && !best.probe.format.isLossless, attempts: attempts, untried: untried)
+        return selection(current, best, preference: preference, attempts: attempts, untried: untried)
     }
 
     /// Whether a catalog the track isn't known in has a channel ready to ask (not cooling down, requests left).
-    private func hasReadyMissingCatalog(for track: MusicTrack) async -> Bool {
+    private func hasReadyMissingCatalog(for track: MusicTrack, before provider: MusicProviderID? = nil) async -> Bool {
         let searchable = Set(companions?.catalogs.map(\.platform) ?? [])
-        for route in routes.order where searchable.contains(route.platform) && track.ids[route.platform] == nil {
+        for route in routes.order {
+            if route.provider == provider { break }
+            guard searchable.contains(route.platform), track.ids[route.platform] == nil else { continue }
             guard providers[route.provider]?.platforms.contains(route.platform) == true, !ownSongsOnly.contains(route.provider) else { continue }
             let key = MusicHealth.key(route.provider.rawValue, route.platform, .resolve)
             if !(await health.failing(key)), await health.remaining(route.provider.rawValue) != 0 { return true }
@@ -691,14 +767,15 @@ public struct MusicResolver: Sendable {
             if preference == .losslessOnly, !probe.format.isLossless { throw MusicProviderError.notLossless }
             let attempt = MusicAttempt(candidate: candidate, outcome: .playable(probe), seconds: seconds)
             return MusicPlaybackSelection(track: track, candidate: candidate, stream: stream, probe: probe,
-                                          degraded: preference.wantsLossless && !probe.format.isLossless, attempts: [attempt], untried: [])
+                                          degraded: preference.wantsLossless && !probe.format.isLossless, attempts: [attempt], untried: [], preference: preference)
         case .failure(let error): throw error
         }
     }
 
-    private func selection(_ track: MusicTrack, _ found: Found, degraded: Bool, attempts: [MusicAttempt], untried: [MusicCandidate]) -> MusicPlaybackSelection {
+    private func selection(_ track: MusicTrack, _ found: Found, preference: MusicQualityPreference, attempts: [MusicAttempt], untried: [MusicCandidate]) -> MusicPlaybackSelection {
         MusicPlaybackSelection(track: track, candidate: found.candidate, stream: found.stream, probe: found.probe,
-                               degraded: degraded, attempts: attempts, untried: untried)
+                               degraded: preference.wantsLossless && !found.probe.format.isLossless, attempts: attempts,
+                               untried: untried, preference: preference)
     }
 
     /// Complete first, then the kind of audio asked for, then the best within it, then what answered first.
@@ -843,8 +920,11 @@ public struct MusicCompanionFinder: Sendable {
     let catalogs: [any MusicCatalogSource]
     public init(catalogs: [any MusicCatalogSource]) { self.catalogs = catalogs }
 
-    public func find(_ track: MusicTrack, timeout: TimeInterval = 6) async -> MusicTrack? {
-        let missing = catalogs.filter { track.ids[$0.platform] == nil }
+    /// `byName`: a song with neither length nor album (`matchesOnlyByName`) takes the first entry of the same title,
+    /// artist and version. Only for one its own source couldn't play (#9543): any other lookup, for a cover or lyrics too,
+    /// leaves such a song alone rather than guess, and asks no catalog that could only guess.
+    public func find(_ track: MusicTrack, timeout: TimeInterval = 6, byName: Bool = false) async -> MusicTrack? {
+        let missing = catalogs.filter { track.ids[$0.platform] == nil && (byName || !track.matchesOnlyByName || $0.platform == .spider) }
         guard !missing.isEmpty, timeout > 0.5 else { return nil }
         let query = ([track.title] + track.artists.prefix(1)).joined(separator: " ")
         let answers = await withTaskGroup(of: (Int, [MusicTrack]?).self) { group in
@@ -864,6 +944,13 @@ public struct MusicCompanionFinder: Sendable {
                 guard let match = results.first(where: { MusicMatching.sameSong(wider, $0) }), let id = match.ids[.spider] else { continue }
                 wider.ids[.spider] = id
                 Diagnostics.shared.record(.info, "music", "companion spider found by title and artist")
+                continue
+            }
+            if byName, wider.matchesOnlyByName, let match = results.first(where: { MusicMatching.sameSong(wider, $0) }) {
+                // The catalogs after this one have to agree with its length or album.
+                wider.duration = match.duration; wider.album = match.album; wider.artwork = wider.artwork ?? match.artwork
+                wider.ids.merge(match.ids) { old, _ in old }
+                Diagnostics.shared.record(.info, "music", "companion \(catalog.platform.rawValue) found by title and artist")
                 continue
             }
             guard let match = results.first(where: { MusicMatching.sameRecording(wider, $0) != nil }) else { continue }

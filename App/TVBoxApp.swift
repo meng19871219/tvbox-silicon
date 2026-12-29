@@ -10,6 +10,8 @@ import TVCore
     #endif
     @State private var updates = Updates()
     @State private var announcements = Announcements()
+    /// Made with the app, so a holiday's theme is on from the first frame.
+    @State private var festivals = Festivals.shared
     /// The assistant (App/Agent), shown on Watch Now and Discover once turned on in Settings.
     @State private var assistant = AssistantController()
     #if os(iOS)
@@ -25,13 +27,26 @@ import TVCore
     @State private var backupTransfer: BackupTransferLink?
     /// A live plugin source link (`yingxia://install-source`), opened in Live Plugins.
     @State private var pluginSourceLink: LivePluginSourceLink?
+    /// A link to a subtitle source, a danmaku server or a badge pack, waiting for the viewer to agree (#7416).
+    @State private var settingImport: SettingImportLink?
+    @AppStorage(FollowNotifications.alertsEnabledKey) private var followAlerts = true
     #endif
     init() {
+        // First: an Apple TV whose preferences a live plugin's channel list made too big stopped at every launch, at the
+        // first save of anything (#8059, #8064).
+        LivePluginStorage.moveLongValuesAtLaunch()
+        // Then the lists of hidden and arranged sources, which grow with them.
+        UserDefaults.packLongListsAtLaunch()
+        #if os(tvOS)
+        Task.detached(priority: .utility) { LivePluginStorage.recordLargePreferences() }
+        #endif
         #if os(macOS)
         // Use thin overlay scrollers app-wide. With "Show scroll bars: Always" or a mouse attached,
         // AppKit otherwise draws wide legacy scrollers that crowd poster grids and the episode rail.
         // The app's own defaults domain takes precedence over the global setting.
         UserDefaults.standard.set("WhenScrolling", forKey: "AppleShowScrollBars")
+        // Frames an earlier build saved under a name that changed at every launch: ~6 KB a launch, never read again.
+        StaleWindowFrames.remove()
         #endif
         #if os(iOS)
         _ = MusicRemoteControl.shared
@@ -41,14 +56,23 @@ import TVCore
         // The follow-update check's background leg registers before launch ends, as the scheduler requires.
         FollowNotifications.registerBackgroundTask()
         #endif
+        #if os(iOS) || os(macOS)
+        FollowNotifications.showWhileOpen()
+        #endif
         SubtitleTranslationSetup.install()
         // Sign-ins an older build saved in plain text go into the Keychain now, not only when next used (#3782).
         Task.detached(priority: .utility) { SecretMigration.run() }
+        // Prepared plugins cleared while they were running go now, before one starts.
+        Task.detached(priority: .utility) { PluginCache.finishClearing() }
+        // Comic pages coloured days ago and not read since.
+        Task.detached(priority: .utility) { MangaColoredPages.device.trim() }
         // The badge pack in Settings, fetched and saved for the player (BadgePacks).
         BadgePacks.refreshAtLaunch()
     }
     var body: some Scene {
-        WindowGroup {
+        // An id, so the Mac saves the window's frame under a name that stays the same from one launch to the next
+        // ("main"): without one, the name held addresses that change at every launch (StaleWindowFrames).
+        WindowGroup(id: "main") {
             // Store, Updates and Announcements go in last, below: sheets attached here show outside RootView.
             RootView()
                 // Opening another profile starts every page again, so none of the last profile's stays on screen (#1456).
@@ -87,6 +111,8 @@ import TVCore
                     if QALaunch.section != nil || QALaunch.page != nil { await QALaunch.start(store); return }
                     #endif
                     await store.restoreSubscription()
+                    // Watch Now's kept rows and homes, read in the background so its first frame has covers (#8845).
+                    WatchNowPreload.start(store)
                     // After the saved subscriptions load, so the ones another device added load beside them.
                     store.cloudSync?.start()
                     // A daily WebDAV backup that is due (#3057): checked here and on leaving the app, never on a timer.
@@ -105,6 +131,7 @@ import TVCore
                     #endif
                     await announcements.check()
                 }
+                .task { await festivals.check() }
                 #if os(tvOS) || os(macOS)
                 .task { BilibiliCastController.shared.start(store) }
                 .onChange(of: store.extrasUnlocked) { _, unlocked in if unlocked { BilibiliCastController.shared.start(store) } }
@@ -155,12 +182,14 @@ import TVCore
                     // Copied away from the main thread: see `OpenedSubscriptionFile.open`.
                     else if url.isFileURL { Task { if let file = await OpenedSubscriptionFile.open(url) { subscriptionRequest = .file(file) } } }
                     else if let link = DouyinHandoff.Link(url) { douyinHandoff = link }
+                    else if let link = SettingImportLink(url) { settingImport = link }
                     else if let link = SubscriptionImportLink(url) { subscriptionRequest = .link(link) }
                     else if let link = LivePluginSourceLink(url), store.extrasUnlocked { pluginSourceLink = link }
                 }
                 .sheet(item: $pluginSourceLink) { link in LivePluginSourceSheet(link: link).environment(store) }
                 .sheet(item: $douyinHandoff) { DouyinHandoffView(link: $0) }
                 .sheet(item: $subscriptionRequest) { SubscriptionImportView(request: $0) }
+                .sheet(item: $settingImport) { SettingImportView(link: $0) }
                 .sheet(item: $backupTransfer) { BackupSendView(link: $0) }
                 #elseif os(macOS)
                 .onOpenURL { url in
@@ -174,17 +203,38 @@ import TVCore
                     if Store.playsOpenedFile(url) { store.playLocalFile(url) }
                     // Copied away from the main thread: see `OpenedSubscriptionFile.open`.
                     else if url.isFileURL { Task { if let file = await OpenedSubscriptionFile.open(url) { subscriptionRequest = .file(file) } } }
+                    else if let link = SettingImportLink(url) { settingImport = link }
                     else if let link = SubscriptionImportLink(url) { subscriptionRequest = .link(link) }
                     else if let link = LivePluginSourceLink(url), store.extrasUnlocked { pluginSourceLink = link }
                 }
                 .sheet(item: $pluginSourceLink) { link in LivePluginSourceSheet(link: link).environment(store) }
                 .sheet(item: $subscriptionRequest) { SubscriptionImportView(request: $0) }
+                .sheet(item: $settingImport) { SettingImportView(link: $0) }
                 .sheet(item: $backupTransfer) { BackupSendView(link: $0) }
                 // Without this, every link opened a second main window, and the sheet showed in both.
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 #endif
                 // A launch that ends while active, without passing through here, crashed or was ended.
                 .onChange(of: scenePhase, initial: true) { _, phase in ErrorReports.shared.onScreen(phase == .active) }
+                // Sign-ins another device saved through iCloud Keychain meanwhile are read again.
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { SecretStores.refresh() }
+                }
+                // Songs played wait on the device and go to the music charts together (MusicListenReporter).
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .background { MusicListenReporter.shared.flush() } else if phase == .active { MusicListenReporter.shared.flushIfDue() }
+                    // Books read likewise, for the profile.
+                    if phase != .inactive { ReadingReporter.shared.flush() }
+                    if phase == .background { YearLogStore.shared.save() }
+                }
+                // The year on this device, for the recap: what the histories know, once the launch is over.
+                .task {
+                    YearLogStore.shared.records = { Profiles.shared.current.isMain }
+                    PlaybackHistory.shared.year = .shared
+                    MusicLibrary.shared.year = .shared
+                    try? await Task.sleep(for: .seconds(20))
+                    YearLogStore.shared.seedFromHistories()
+                }
                 // A day of use earns a point while signed in (Settings › Account).
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active { Task { await AccountStore.shared.markActiveDay() } }
@@ -193,13 +243,31 @@ import TVCore
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active { AccountStore.shared.resumeTelegram() }
                 }
-                // A followed series may have aired new episodes since the last look (#1186).
+                .onChange(of: Incognito.shared.sessionID) { _, _ in DiscoverSources.discardStaleSearches() }
+                // A followed series may have aired new episodes since the last look (#1186), and a subscribed
+                // podcast published some (#8219): one check after the other.
                 .onChange(of: scenePhase, initial: true) { _, phase in
-                    if phase == .active { Task { await FollowNotifications.checkNow(store: store) } }
+                    if phase == .active {
+                        Task {
+                            await FollowNotifications.checkNow(store: store)
+                            #if os(iOS) || os(macOS)
+                            await FollowNotifications.planAhead(store: store)
+                            #endif
+                            await PodcastNotifications.checkNow(store: store)
+                            await ShelfNotifications.checkNow()
+                        }
+                    }
                 }
+                #if os(iOS) || os(macOS)
+                .onChange(of: store.followedShows.shows.map(\.id)) { _, _ in Task { await FollowNotifications.planAhead(store: store) } }
+                .onChange(of: store.followedTitles.titles.map(\.id)) { _, _ in Task { await FollowNotifications.planAhead(store: store) } }
+                .onChange(of: followAlerts) { _, _ in Task { await FollowNotifications.planAhead(store: store) } }
+                #endif
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .background {
                         #if os(iOS) || os(macOS)
+                        // The permission asked for on following a series may have been answered since.
+                        Task { await FollowNotifications.planAhead(store: store) }
                         WidgetPublisher.shared.flush()
                         #endif
                         #if os(iOS) || os(tvOS)
@@ -215,6 +283,9 @@ import TVCore
                         Task { await ErrorReports.shared.sendIfDue() }
                         // Another viewer may have taken over the Apple TV: ask iCloud for what changed (#584).
                         store.cloudSync?.refresh()
+                        // The device's language is changed in System Settings, with the app away, and the notification
+                        // that says so does not always come: read it again on the way back (#9171).
+                        LanguageWatch.shared.read()
                     }
                     #if os(tvOS) || os(macOS)
                     // Phones only see the TV while the app is open.
@@ -229,13 +300,15 @@ import TVCore
                     #if !os(macOS)
                     if phase == .background { DownloadsLifecycle.enteredBackground() }
                     if phase == .active { DownloadsLifecycle.becameActive() }
+                    if phase == .background { BackgroundMemory.enteredBackground(store) }
+                    if phase == .active { BackgroundMemory.becameActive() }
                     #endif
                     #if os(iOS)
                     // Ask for the follow-update check's next background look as the app leaves.
                     if phase == .background { FollowNotifications.scheduleBackgroundTask() }
                     #endif
                     // Apple TV and Mac sessions run for days; look again when the app comes back.
-                    if phase == .active { Task { await updates.check(); await announcements.check() } }
+                    if phase == .active { Task { await updates.check(); await announcements.check(); await festivals.check() } }
                 }
                 #if os(tvOS)
                 .preferredColorScheme(.dark)
@@ -246,6 +319,7 @@ import TVCore
                 // Outside every modifier above, so the import and Douyin sheets get them too: on RootView alone, a
                 // yingxia://import link stopped the app ("No Observable object of type Store found", TestFlight 49-51).
                 .environment(store).environment(updates).environment(announcements).environment(assistant)
+                .modifier(AppLocale())
         }
         #if os(macOS)
         .defaultSize(width: 1240, height: 820)
@@ -284,7 +358,7 @@ import TVCore
         #if os(macOS)
         // The music mini player, floating over other apps at the bottom right; also in the Window menu.
         Window(L10n.text("Mini Player"), id: MusicMacMiniPlayer.windowID) {
-            MusicMacMiniPlayer().environment(store).modifier(ThemeTint())
+            MusicMacMiniPlayer().environment(store).modifier(ThemeTint()).modifier(AppLocale())
         }
         .windowStyle(.plain)
         .windowLevel(.floating)
@@ -390,6 +464,8 @@ struct SubscriptionImportView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var adding = false
     @State private var failure: String?
+    /// The page this is to `ImportConflictDialog`: a question about a picked file's name shows here only (#1682).
+    @State private var conflictPresenter = UUID()
     /// What the import added, shown before the sheet closes: a directory's subscriptions arrive switched off.
     @State private var added: String?
 
@@ -452,6 +528,8 @@ struct SubscriptionImportView: View {
         #endif
         .onAppear { if case .file(let file) = request, let reason = file.failure { failure = reason } }
         .onDisappear { if case .file(let file) = request { file.discard() } }
+        // A file named like one already added asks Replace or Keep Both (#1682).
+        .importConflictDialog(presenter: conflictPresenter)
     }
 
     /// An opened file that couldn't be read, which there is nothing to add from.
@@ -481,14 +559,123 @@ struct SubscriptionImportView: View {
 
     private func add() {
         adding = true; failure = nil
-        Task {
+        store.importConflicts.start(conflictPresenter) {
             switch request {
             case .link(let link): await store.importSubscription(address: link.address.absoluteString, name: link.name)
-            case .file(let file): if let copy = file.copy { await store.importSubscriptionFile(copy) }
+            case .file(let file):
+                // Cancelling the question about a clashing name adds nothing: the page stays as it was, with Add (#1682).
+                if let copy = file.copy, await store.importSubscriptionFile(copy, presenter: conflictPresenter) == .cancelled {
+                    adding = false
+                    return
+                }
             }
             adding = false
             // Settings shows these too; here they say what did or did not arrive.
             if let error = store.importError { failure = error } else { added = store.notice ?? L10n.text("Done") }
+        }
+    }
+}
+
+/// What a `yingxia://import?type=` link opens (#7416): the subtitle source, danmaku server or badge pack it names. Nothing
+/// is fetched or saved before Add, as with a subscription's link.
+struct SettingImportView: View {
+    let link: SettingImportLink
+    @Environment(\.dismiss) private var dismiss
+    @StoredSetting(BadgePack.addressKey) private var badgePack = BadgePack.defaultAddress
+    @State private var adding = false
+    @State private var added = false
+    @State private var failure: String?
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 18) {
+                Image(systemName: symbol)
+                    .font(.system(size: 40)).foregroundStyle(Brand.accent)
+                    .frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.text("Address")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(link.address.absoluteString).font(.callout).lineLimit(3).truncationMode(.middle).textSelection(.enabled)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentPanel(cornerRadius: 16)
+                if let note, !added { Text(note).font(.footnote).foregroundStyle(.secondary) }
+                if let failure {
+                    Label(failure, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(Brand.amber)
+                }
+                if added {
+                    Label(L10n.text("Done"), systemImage: "checkmark.circle.fill").font(.callout).foregroundStyle(.green)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background { Backdrop() }
+            .navigationTitle(title)
+            .toolbar {
+                if !added {
+                    ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Cancel")) { dismiss() } }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if added { Button(L10n.text("Done")) { dismiss() }.fontWeight(.semibold) }
+                    else if adding { ProgressView() }
+                    else { Button(L10n.text(replaces ? "Replace" : "Add")) { Task { await add() } }.fontWeight(.semibold) }
+                }
+            }
+        }
+        #if os(iOS)
+        .presentationDetents([.medium, .large])
+        #endif
+        .interactiveDismissDisabled(adding)
+    }
+
+    /// There is one badge pack at a time, so another's address takes its place.
+    private var replaces: Bool { link.kind == .badges && !badgePack.isEmpty }
+
+    private var title: String {
+        switch link.kind {
+        case .subtitle: L10n.text("Subtitle Sources")
+        case .danmaku: L10n.text("Danmaku Service")
+        case .badges: L10n.text("Badge Pack")
+        }
+    }
+
+    private var symbol: String {
+        switch link.kind {
+        case .subtitle: "captions.bubble.fill"
+        case .danmaku: "text.bubble.fill"
+        case .badges: "tag.fill"
+        }
+    }
+
+    /// The notes these have on their own Settings pages.
+    private var note: String? {
+        switch link.kind {
+        case .subtitle: SubtitleSourcesView.addNote
+        case .danmaku: DanmakuService.serversNote
+        // Any other style draws its own tags, so the pack would seem not to have been added.
+        case .badges: L10n.text("The badges show when the style in Video Tag Style is Badges.")
+        }
+    }
+
+    private func add() async {
+        adding = true; failure = nil
+        defer { adding = false }
+        do {
+            switch link.kind {
+            case .subtitle: try await SubtitleSourceLibrary.shared.add(address: link.address)
+            // Saved without a test, as one typed in Settings is (#4492).
+            case .danmaku:
+                let server = try DanmakuService.normalized(link.address.absoluteString)
+                try DanmakuService.save(servers: DanmakuService.servers() + [server])
+            case .badges:
+                // The pack in use stays unless this address really gives one.
+                guard await BadgePacks.shared.refresh(link.address) else { failure = L10n.text("This badge pack can't be read."); return }
+                badgePack = link.address.absoluteString
+            }
+            added = true
+        } catch {
+            failure = link.kind == .subtitle ? L10n.text("The source wasn't added. %@", error.localizedDescription) : error.localizedDescription
         }
     }
 }
@@ -623,99 +810,91 @@ struct MacPlaybackMenu: View {
     }
 }
 
-/// Hold ⌘Q to Quit (#6078), off unless switched on in Settings: as in Chrome, a quick ⌘Q only says to hold it, and
-/// holding it for a moment quits. Quit chosen with the pointer, from the Dock or at log out quits at once.
-@MainActor enum MacHoldToQuit {
-    static let key = "macHoldToQuit"
-    private static let hold: TimeInterval = 1
-    private static var timer: Timer?
-    private static var monitor: Any?
-    private static var hint: NSPanel?
-    private static var hideTask: Task<Void, Never>?
+#endif
 
-    static var appName: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String) ?? L10n.text("Yingxia")
+#if !os(macOS)
+/// Gives back the memory idle plugin runtimes hold once the app has stayed in the background a while. iOS ends
+/// suspended apps when it needs memory, the largest first, and a suspended app hears no memory warning to free
+/// anything: 680 such exits on 249 installs of build 93 in three days (MetricKit, d86271715134), with a few hundred MB
+/// of idle Java heap after a Global Search over plugin sources. Not while something plays: a listening source's next
+/// episode, or a video's, still needs its plugin. A video left paused, or sound that stops while the app is away, plays
+/// nothing: iOS suspends the app then as well. A quick switch to another app and back keeps them open.
+@MainActor enum BackgroundMemory {
+    static let delay: Duration = .seconds(10)
+    private static var task: UIBackgroundTaskIdentifier = .invalid
+    private static var pending: Task<Void, Never>?
+    /// Counts up each time the app leaves or comes back, so a change seen for an earlier visit does nothing.
+    private static var visit = 0
+    /// Left with nothing playing, so iOS may have suspended the app and taken its listening sockets.
+    private static var mayHaveSlept = false
+
+    static func enteredBackground(_ store: Store) {
+        mayHaveSlept = store.playing == nil && !store.videoFloats && !store.music.isPlaying
+        visit += 1
+        releaseOnceQuiet(store, visit: visit)
     }
 
-    static func quit() {
-        guard UserDefaults.standard.bool(forKey: key), let event = NSApp.currentEvent, event.type == .keyDown else {
-            NSApp.terminate(nil)
-            return
+    /// Whether sound or picture goes on with the app away, here or on a TV that fetches it through this device.
+    private static func playsOn(_ store: Store) -> Bool {
+        if store.music.isPlaying { return true }
+        guard store.playing != nil || store.videoFloats else { return false }
+        #if os(iOS)
+        if CastController.shared.device != nil { return true }
+        #endif
+        guard let session = store.videoSession else { return true }
+        return !session.paused || session.player.isExternalPlaybackActive
+    }
+
+    /// Releases it all after `delay` without playback, and looks again whenever playback stops or starts meanwhile.
+    private static func releaseOnceQuiet(_ store: Store, visit: Int) {
+        guard visit == self.visit else { return }
+        let plays = withObservationTracking { playsOn(store) } onChange: {
+            // Told just before the change: read it after.
+            Task { @MainActor in releaseOnceQuiet(store, visit: visit) }
         }
-        // The key repeats while it is held: the first press counts.
-        guard timer == nil else { return }
-        showHint()
-        // Letting go of Q or ⌘ first takes it back.
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyUp, .flagsChanged]) { event in
-            nonisolated(unsafe) let event = event
-            MainActor.assumeIsolated {
-                // 12 is Q's key code.
-                if (event.type == .keyUp && event.keyCode == 12) || (event.type == .flagsChanged && !event.modifierFlags.contains(.command)) {
-                    cancel()
-                }
-            }
-            return event
-        }
-        timer = Timer.scheduledTimer(withTimeInterval: hold, repeats: false) { _ in
-            MainActor.assumeIsolated {
-                reset()
-                NSApp.terminate(nil)
-            }
+        guard !plays, task == .invalid else { return }
+        let id = UIApplication.shared.beginBackgroundTask(withName: "Release plugin memory") { end(nil) }
+        guard id != .invalid else { return }
+        task = id
+        pending = Task {
+            try? await Task.sleep(for: delay)
+            if !Task.isCancelled, !playsOn(store) { await release(store) }
+            end(id)
         }
     }
 
-    private static func cancel() {
-        reset()
-        // The hint stays a moment, so a quick press can be read.
-        hideTask?.cancel()
-        hideTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.2))
-            guard !Task.isCancelled else { return }
-            hint?.orderOut(nil)
-        }
+    private static func release(_ store: Store) async {
+        // A paused video that comes through a plugin's own server needs that plugin again on Play.
+        let video = store.playing != nil || store.videoFloats ? store.videoSession : nil
+        let needsPlugin = await video?.playsThroughPlugin() ?? false
+        // A paused cloud video's chunks behind the player: up to 320 MB are kept, and only those ahead are read next.
+        await CloudStreams.releasePlayed()
+        if !Task.isCancelled, !needsPlugin { await Task.detached(priority: .utility) { EmbeddedJarHost.releaseIdle() }.value }
+        // CatPawOpen bundles: each runs in a worker with its own heap, and devices of 5 GB or more keep any number.
+        if !Task.isCancelled, !needsPlugin { await EmbeddedNodeHost.shared.releaseIdle() }
+        // Comic sources: a QuickJS runtime each, on its own large-stack thread (#8116).
+        if !Task.isCancelled { await MangaRuntime.shared.releaseIdle() }
+        // Python sources: one interpreter, where each source keeps its spider and the last response its proxy sent.
+        if !Task.isCancelled, !needsPlugin { await EmbeddedPythonHost.shared.releaseIdle() }
     }
 
-    private static func reset() {
-        timer?.invalidate(); timer = nil
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
+    static func becameActive() {
+        visit += 1
+        pending?.cancel(); pending = nil
+        end(nil)
+        // Not after Control Center or a video that played on: a proxy busy with four streams fails the health check,
+        // and rebuilding it would cut them off.
+        guard mayHaveSlept else { return }
+        mayHaveSlept = false
+        // It waits for the plugin runtime, so not on one of Swift's own threads.
+        DispatchQueue.global(qos: .utility).async { EmbeddedJarHost.recoverListenersIfStarted() }
     }
 
-    private static func showHint() {
-        hideTask?.cancel()
-        let panel = hint ?? makeHint()
-        hint = panel
-        if let screen = NSApp.keyWindow?.screen ?? NSScreen.main {
-            let frame = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.midY - panel.frame.height / 2))
-        }
-        panel.orderFrontRegardless()
-    }
-
-    private static func makeHint() -> NSPanel {
-        let label = NSTextField(labelWithString: L10n.text("Hold ⌘Q to Quit"))
-        label.font = .systemFont(ofSize: 22, weight: .semibold)
-        label.alignment = .center
-        let size = NSSize(width: max(300, label.intrinsicContentSize.width + 64), height: 72)
-        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: true)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.level = .floating
-        panel.hasShadow = true
-        panel.ignoresMouseEvents = true
-        let backing = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        backing.material = .hudWindow
-        backing.state = .active
-        backing.wantsLayer = true
-        backing.layer?.cornerRadius = 16
-        backing.layer?.masksToBounds = true
-        label.frame = NSRect(x: 0, y: (size.height - label.intrinsicContentSize.height) / 2, width: size.width,
-                             height: label.intrinsicContentSize.height)
-        backing.addSubview(label)
-        panel.contentView = backing
-        return panel
+    /// Ends the background task: `id`'s only, or whichever is open.
+    private static func end(_ id: UIBackgroundTaskIdentifier?) {
+        guard task != .invalid, id == nil || id == task else { return }
+        UIApplication.shared.endBackgroundTask(task)
+        task = .invalid
     }
 }
 #endif

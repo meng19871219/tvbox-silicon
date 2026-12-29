@@ -325,15 +325,17 @@ let source = null;   // the source as scripts see it
 function makeSource(json) {
     const key = String(json.bookSourceUrl ?? '');
     return Object.assign(Object.create({
+        // Rhino reads a Java getter as a property too: `source.key + '/search'`.
+        key, tag: json.bookSourceName ?? key,
         getKey() { return key; }, getTag() { return json.bookSourceName ?? key; },
         put(k, v) { store.set('v', k, v); return v; }, get(k) { return store.get('v', k); },
         getVariable() { return store.get('sourceVariable', 'v'); }, putVariable(v) { if (v == null) store.remove('sourceVariable', 'v'); else store.set('sourceVariable', 'v', v); },
         setVariable(v) { this.putVariable(v); },
         getLoginInfo() { return store.get('login', 'info') || null; }, getLoginInfoMap() { return mapView(lenientJSON(store.get('login', 'info'))); },
         putLoginInfo(info) { store.set('login', 'info', info); return true; }, removeLoginInfo() { store.remove('login', 'info'); },
-        getLoginHeader() { return store.get('login', 'header') || null; }, getLoginHeaderMap() { return lenientJSON(store.get('login', 'header')) ?? null; },
+        getLoginHeader() { return store.get('login', 'header') || null; }, getLoginHeaderMap() { const kept = lenientJSON(store.get('login', 'header')); return kept && typeof kept === 'object' ? mapView(kept) : null; },
         putLoginHeader(header) { store.set('login', 'header', header); }, removeLoginHeader() { store.remove('login', 'header'); },
-        getHeaderMap(hasLoginHeader = false) { return headerMap(hasLoginHeader); },
+        getHeaderMap(hasLoginHeader = false) { return mapView(headerMap(hasLoginHeader)); },
         evalJS(js) { return new Analyzer({}).evalJS(String(js), null); },
         refreshExplore() { exploreKindsKept = null; }, refreshJSLib() { }, getConcurrentRate() { return json.concurrentRate ?? null; },
         getDisplayNameGroup() { return json.bookSourceName ?? ''; },
@@ -347,6 +349,7 @@ function mapView(value) {
         getOrDefault(k, d) { return String(k) in map ? map[String(k)] : d; }, containsKey(k) { return String(k) in map; },
         remove(k) { const old = map[String(k)] ?? null; delete map[String(k)]; return old; }, keySet() { return Object.keys(map); },
         values() { return Object.values(map); }, size() { return Object.keys(map).length; }, isEmpty() { return !Object.keys(map).length; },
+        putAll(other) { for (const [k, v] of Object.entries(other instanceof JavaMap ? other.toJSON() : other ?? {})) map[k] = v; },
     };
     for (const [k, fn] of Object.entries(methods)) Object.defineProperty(map, k, { value: fn, enumerable: false, configurable: true, writable: true });
     return map;
@@ -404,6 +407,8 @@ class Book extends RuleData {
         this.durChapterIndex = 0; this.durChapterTitle = ''; this.totalChapterNum = 0; this.type = 8; this.customIntro = null; this.customCoverUrl = null; this.infoHtml = null; this.tocHtml = null;
     }
     getRealAuthor() { return this.author; }
+    // Legado's "reverse the table of contents" for this book, which some sources turn on from a word in the search.
+    getReverseToc() { return this.getVariable('reverseToc') === 'true'; } setReverseToc(on) { this.putVariable('reverseToc', on ? 'true' : null); }
     getUnreadChapterNum() { return 0; }
     getDisplayCover() { return this.coverUrl; }
     getDisplayIntro() { return this.intro; }
@@ -449,11 +454,13 @@ class JsoupResponse extends StrResponse {
 let requestCount = 0, deadline = Infinity;
 const tracing = (() => { try { return host('novel.flag', 'trace') === '1'; } catch { return false; } })();
 const hasHeader = (headers, name) => Object.keys(headers).some(k => k.toLowerCase() === name.toLowerCase());
-function sendHTTP({ url, method = 'GET', headers = {}, body = null, timeout = 15000 }) {
+function sendHTTP({ url, method = 'GET', headers = {}, body = null, timeout = 15000, passesChecks = false }) {
     if (++requestCount > 400) fail('This source made too many requests.');
     const left = deadline - Date.now();
     if (left < 500) fail('The book source took too long to answer.');
-    const request = { url, method, headers: { ...headers }, timeout: Math.min(timeout, left), jar: String(S?.bookSourceUrl ?? '') };
+    const request = { url, method, headers: { ...headers }, timeout: Math.min(timeout, left), jar: String(S?.bookSourceUrl ?? ''),
+        // `fetchResponse` passes a bot check in the web view itself; for the others the app does, within what is left.
+        passesChecks, left: Math.min(left, 60000) };
     if (!hasHeader(request.headers, 'User-Agent')) request.headers['User-Agent'] = UA;
     if (!hasHeader(request.headers, 'Cookie')) { const manual = cookie.manual(url); if (manual) request.headers.Cookie = manual; }
     if (body != null && method !== 'GET' && method !== 'HEAD') request.body = body;
@@ -584,7 +591,7 @@ function fetchResponse(request) {
                 const text = m ? (m[2] ? decodeBase64(m[3], request.charset) : decodeURIComponent(m[3])) : '';
                 return new StrResponse(url, text, 200, {});
             }
-            const answer = sendHTTP({ url, method: request.method, headers, body });
+            const answer = sendHTTP({ url, method: request.method, headers, body, passesChecks: true });
             const text = request.type ? hexFromBytes(bytesFromBase64(answer.base64 ?? '')) : decodeAnswer(answer, request.charset);
             // A bot check a browser passes by itself (Cloudflare, a probe.js page): pass it in the web view, whose
             // cookies then go with the source's next requests.
@@ -593,7 +600,7 @@ function fetchResponse(request) {
                 // The check passed on the site's front page, then the form again with its cookies.
                 try {
                     webView({ url: url.replace(/^(https?:\/\/[^/?#]+).*$/i, '$1/'), headers, challenge: true });
-                    const again = sendHTTP({ url, method: request.method, headers, body });
+                    const again = sendHTTP({ url, method: request.method, headers, body, passesChecks: true });
                     const retried = decodeAnswer(again, request.charset);
                     if (!isBotCheck(again.code, retried)) return new StrResponse(again.url || url, retried, again.code ?? 0, again.headers ?? {});
                 }
@@ -604,7 +611,7 @@ function fetchResponse(request) {
                     const page = webView({ url, headers, challenge: true });
                     // The request again, now with the check's cookies: the page as the source's rules expect it
                     // (a browser may land elsewhere, such as a site's mobile pages).
-                    const again = sendHTTP({ url, method: 'GET', headers });
+                    const again = sendHTTP({ url, method: 'GET', headers, passesChecks: true });
                     const retried = decodeAnswer(again, request.charset);
                     if (!isBotCheck(again.code, retried)) return new StrResponse(again.url || url, retried, again.code ?? 0, again.headers ?? {});
                     if (!isBotCheck(200, page.content)) return new StrResponse(page.url || url, page.content, 200, {});
@@ -1015,7 +1022,7 @@ function regexElement(text, regs, index = 0) {
 }
 
 // --- HtmlFormatter ---------------------------------------------------------------------------
-const imgPattern = /<img[^>]*\ssrc\s*=\s*['"]([^'"{>]*\{(?:[^{}]|\{[^}>]+\})+\})['"][^>]*>|<img[^>]*\sdata-(?:src|original|srcset)\s*=\s*['"]([^'">]+)['"][^>]*>|<img[^>]*\ssrc\s*=\s*"([^">]+)"[^>]*>|<img[^>]*\s(?:data-[^=>]*|src)=\s*['"]([^'">]*)['"][^>]*>/gi;
+const imgPattern = /<img[^>]*\ssrc\s*=\s*['"]([^'"{>]*\{(?:[^{}]|\{[^}>]+\})+\})['"][^>]*>|<img[^>]*\sdata-(?:src|original|srcset)\s*=\s*['"]([^'">]+)['"][^>]*>|<img[^>]*\ssrc\s*=\s*"([^">]+)"[^>]*>|<img[^>]*\s(?:data-[^=>]*|srcset|src)\s*=\s*['"]([^'">]*)['"][^>]*>/gi;
 function formatText(html, otherRegex, indent) {
     return String(html ?? '').replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\r/g, '\n')
         .replace(/(&nbsp;)+/g, ' ').replace(/(&ensp;|&emsp;)/g, ' ').replace(/(&thinsp;|&zwnj;|&zwj;| |‌|‍)/g, '')
@@ -1024,11 +1031,21 @@ function formatText(html, otherRegex, indent) {
 }
 const formatIntro = html => formatText(html, /<\/?[a-zA-Z]+(?=[ >])[^<>]*>/g, '');
 function formatKeepImg(html, base) {
-    const keep = formatText(html, /<\/?(?!img)[a-zA-Z]+(?=[ >])[^<>]*>/g, '　　');
+    // Mixed text/image chapters also arrive as Markdown or BBCode images; normalise them to the
+    // <img> form below so every spelling lands in the same marker-paragraph path.
+    const mixed = String(html ?? '')
+        .replace(/!\[([^\]]*)\]\(\s*<?([^\s)>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g,
+                 (all, alt, src) => `<img src="${src.replace(/"/g, '&quot;')}" alt="${alt.replace(/"/g, '&quot;')}">`)
+        .replace(/\[img(?:=([^\]]*))?\]([^\[\]]+)\[\/img\]/gi,
+                 (all, alt, src) => `<img src="${src.trim().replace(/"/g, '&quot;')}" alt="${String(alt ?? '').replace(/"/g, '&quot;')}">`);
+    const keep = formatText(mixed, /<\/?(?!img)[a-zA-Z]+(?=[ >])[^<>]*>/g, '　　');
     return keep.replace(imgPattern, (all, g1, g2, g3, g4) => {
         let param = '', src;
         if (g1) { const [u, o] = splitOptions(g1); src = u; if (o != null) param = ',' + o; } else src = g2 ?? g3 ?? g4 ?? '';
-        return `<img src="${absoluteURL(base, src) + param}">`;
+        // A srcset lists the picture at several sizes (`a.jpg 1x, b.jpg 2x`): the first one.
+        if (!g1 && /\s\d+(?:\.\d+)?[wx](?:\s*,|\s*$)/i.test(src)) src = src.trim().split(/\s+/)[0];
+        const alt = /\salt\s*=\s*['"]([^'"]*)['"]/i.exec(all)?.[1] ?? '';
+        return `<img src="${absoluteURL(base, src) + param}" alt="${alt.replace(/"/g, '&quot;')}">`;
     });
 }
 const formatBookName = name => String(name ?? '').replace(/\s+作\s*者.*|\s+\S+\s+著/g, '').trim();
@@ -1199,6 +1216,9 @@ class Analyzer {
         this.locals = {}; this.docCache = null; this.jsonCache = null;
     }
     get book() { return this.ruleData instanceof Book ? this.ruleData : null; }
+    // Rhino reads a Java getter as a property: `java.source.getLoginInfoMap()`.
+    get source() { return source; }
+    get tag() { return S.bookSourceName; }
     setContent(content, baseUrl) {
         if (content == null) throw new Error('Content cannot be null');
         if (isNode(content) && (content.type === 'attribute' || content.type === 'text')) content = XPath.asString(content);
@@ -1488,7 +1508,26 @@ Object.assign(Analyzer.prototype, {
     startBrowser(url) { openBrowser(this, url, false); },
     startBrowserAwait(url) { return openBrowser(this, url, true); },
     showBrowser() { fail('This source needs a browser, which Yingxia does not offer.'); }, openUrl() { }, openVideoPlayer() { },
-    getVerificationCode() { fail('This source needs a verification code, which Yingxia cannot show.'); },
+    // Legado's captcha dialog (#5384): during sign-in the script stops here, the app shows the
+    // picture and asks, and the script runs again with the typed code from the journal. The
+    // picture is fetched through the source's own requests, so its cookies are the ones the
+    // sign-in then sends. Outside sign-in there is nobody to ask.
+    getVerificationCode(imageUrl) {
+        const run = signInNow;
+        if (!run) fail('This source needs a verification code, which Yingxia cannot show.');
+        if (run.page || run.captcha) throw new SignInStop();
+        const address = absoluteURL(this.baseUrl ?? S.bookSourceUrl, String(imageUrl ?? ''));
+        const [page] = splitOptions(address);
+        if (!isWebAddress(page)) fail('This source has no valid verification-code picture.');
+        const answer = sendHTTP({ url: page, headers: { Referer: String(S.bookSourceUrl ?? '') } });
+        const kept = run.journal[run.at];
+        if (kept && kept.kind === 'captcha') { run.at++; return kept.answer; }
+        if (kept) run.journal.length = run.at;
+        run.captchaAt = run.at;
+        const type = String(answer.headers?.['content-type'] ?? 'image/png').split(';')[0].trim() || 'image/png';
+        run.captcha = 'data:' + type + ';base64,' + (answer.base64 ?? '');
+        throw new SignInStop();
+    },
     queryTTF() { return null; }, queryBase64TTF() { return null; }, replaceFont(text) { return text; },
     getReadBookConfig() { return '{}'; }, getReadBookConfigMap() { return {}; }, getThemeMode() { return 'day'; }, getThemeConfig() { return '{}'; }, getThemeConfigMap() { return {}; },
     refreshBookInfo() { }, refreshBookToc() { }, refreshContent() { }, cacheContent() { }, tick() { }, reGetBook() { }, refreshTocUrl() { },
@@ -1795,7 +1834,7 @@ function chapterList(book) {
     if (!reverse) all.reverse();
     const seen = new Set(), unique = [];
     for (const c of all) { if (seen.has(c.url)) continue; seen.add(c.url); unique.push(c); }
-    unique.reverse();
+    if (!book.getReverseToc()) unique.reverse();
     unique.forEach((c, i) => { c.index = i; });
     if (rule.formatJs && String(rule.formatJs).trim()) {
         const an = new Analyzer({ ruleData: book });
@@ -1900,9 +1939,21 @@ function exploreKinds() {
         const js = /^@js:/i.test(text) ? text.slice(4) : text.slice(4, text.lastIndexOf('<'));
         const an = new Analyzer({});
         an.baseUrl = S.bookSourceUrl;
-        an.locals = { infoMap: {} };
-        const v = an.evalJS(js, null);
-        text = typeof v === 'string' ? v.trim() : v == null ? '' : safeJSON(v);
+        // What the page's selectors and text fields hold. `save()` keeps it in Legado; here each run starts from the defaults.
+        const infoMap = mapView(null);
+        Object.defineProperty(infoMap, 'save', { value() { } });
+        an.locals = { infoMap };
+        const run = () => { const v = an.evalJS(js, null); return typeof v === 'string' ? v.trim() : v == null ? '' : safeJSON(v); };
+        text = run();
+        // Legado's page fills in a selector's default as it shows it, and the script lists that choice's kinds from then on.
+        let filled = false;
+        const controls = text.startsWith('[') ? lenientJSON(text) : null;
+        for (const k of Array.isArray(controls) ? controls : []) {
+            if (!k || (k.type !== 'select' && k.type !== 'toggle') || k.title == null || infoMap.get(k.title)) continue;
+            const value = k.default ?? k.chars?.[0];
+            if (value != null) { infoMap.put(k.title, String(value)); filled = true; }
+        }
+        if (filled) text = run();
     }
     const kinds = [];
     const list = text.trim().startsWith('[') ? lenientJSON(text) : null;
@@ -1914,6 +1965,8 @@ function exploreKinds() {
             if (typeof style === 'string') { try { style = JSON.parse(style); } catch { style = null; } }
             const kind = { title: String(k.title), url: k.url == null ? '' : String(k.url) };
             if (style && typeof style === 'object' && style.layout_wrapBefore) kind.wrap = true;
+            // One as wide as the page (a genre) heads the lists after it.
+            if (style && typeof style === 'object' && Number(style.layout_flexBasisPercent) === 1) kind.full = true;
             kinds.push(kind);
         }
     } else {
@@ -2030,6 +2083,7 @@ const javaClasses = {
     'org.jsoup.Jsoup': { parse: (html) => parseDocument(String(html ?? '')), connect: jsoupConnect, clean: html => String(html ?? '').replace(/<[^>]+>/g, '') },
     'org.jsoup.Connection.Method': { GET: { name: () => 'GET' }, POST: { name: () => 'POST' }, PUT: { name: () => 'PUT' }, HEAD: { name: () => 'HEAD' }, DELETE: { name: () => 'DELETE' } },
     'org.jsoup.nodes.Document': Object, 'org.jsoup.nodes.Element': Object,
+    'org.jsoup.select.Elements': function (...items) { return items.length === 1 && Array.isArray(items[0]) ? Array.from(items[0]) : items.filter(isNode); },
     'com.google.gson.JsonSyntaxException': SyntaxError, 'com.script.ScriptException': Error, 'org.mozilla.javascript.EcmaError': Error,
 };
 // OkHttp and Hutool, which some sources drive directly through JavaImporter.
@@ -2145,20 +2199,22 @@ class SignInRun {
     constructor(code, values, earlier = null) {
         this.code = code; this.given = values; this.values = { ...values }; this.said = [];
         this.journal = earlier?.journal ?? []; this.at = 0;
-        this.visited = earlier ? earlier.visited + 1 : 0; // pages the viewer has been to and come back from
+        this.visited = earlier ? earlier.visited + (earlier.page ? 1 : 0) : 0; // pages the viewer has been to and come back from
         this.shown = earlier ? earlier.shown + earlier.said.length : 0; // messages the viewer has seen
         this.opened = this.spoken = 0; // how many of each this run has come to
         this.page = null; // the page the script waits for
         this.later = null; // a page it opened without waiting
+        this.captcha = null; // the verification-code picture the script waits for (#5384)
+        this.captchaAt = -1; // where its answer goes in the journal
     }
-    say(message) { if (!this.page && ++this.spoken > this.shown) this.said.push(message); }
+    say(message) { if (!this.page && !this.captcha && ++this.spoken > this.shown) this.said.push(message); }
 }
 let signInNow = null, signInWaiting = null;
 function journalled(kind, call) {
     const run = signInNow;
     if (!run) return call();
     // A script's own `catch` around the browser call runs on: it is to change nothing.
-    if (run.page) { if (kind === 'store') return ''; throw new SignInStop(); }
+    if (run.page || run.captcha) { if (kind === 'store') return ''; throw new SignInStop(); }
     const kept = run.journal[run.at];
     if (kept && kept.kind !== kind) run.journal.length = run.at; // it took another way this time
     if (run.at === run.journal.length) run.journal.push({ kind, answer: call() });
@@ -2199,12 +2255,13 @@ function signInRun(code, values, earlier = null) {
     const run = signInNow = new SignInRun(code, values, earlier);
     signInWaiting = null;
     const outcome = value => {
-        if (run.page) signInWaiting = run;
-        return { value, said: run.said, values: run.values, browser: run.page ?? run.later ?? undefined };
+        if (run.page || run.captcha) signInWaiting = run;
+        return { value, said: run.said, values: run.values, browser: run.page ?? run.later ?? undefined,
+                 captcha: run.captcha ?? undefined };
     };
     try { return outcome(signInEval(code, values)); }
     catch (error) {
-        if (run.page) return outcome(true);
+        if (run.page || run.captcha) return outcome(true);
         // The page it opened without waiting is shown all the same, with the script's message.
         if (run.later) { run.said.push(error.message); return outcome(true); }
         throw error;
@@ -2216,8 +2273,18 @@ function signInResumed(page) {
     const run = signInWaiting;
     signInWaiting = null;
     if (!run || hostOf(run.page) !== hostOf(page)) return { said: [], values: null };
-    const { said, values, browser } = signInRun(run.code, run.given, run);
-    return { said, values, browser };
+    const { said, values, browser, captcha } = signInRun(run.code, run.given, run);
+    return { said, values, browser, captcha };
+}
+/// The viewer typed the verification code (#5384): the rest of that script, with the code journalled.
+function signInCaptcha(code) {
+    const run = signInWaiting;
+    signInWaiting = null;
+    if (!run || run.captchaAt < 0) return { said: [], values: null };
+    run.journal[run.captchaAt] = { kind: 'captcha', answer: String(code ?? '') };
+    run.journal.length = run.captchaAt + 1;
+    const { said, values, browser, captcha } = signInRun(run.code, run.given, run);
+    return { said, values, browser, captcha };
 }
 function signInRows(stored) {
     const rule = String(S.loginUi ?? '').trim();
@@ -2262,16 +2329,16 @@ function signIn(values) {
     if (!Object.keys(map).length) { store.remove('login', 'info'); return { said: [], values: null }; }
     store.set('login', 'info', JSON.stringify(map));
     if (!loginScript()) return { said: [], values: null };
-    const { value, said, values: changed, browser } = signInRun("typeof login == 'function' ? (login.apply(this), true) : false", map);
+    const { value, said, values: changed, browser, captcha } = signInRun("typeof login == 'function' ? (login.apply(this), true) : false", map);
     if (value === false) fail('This source has no login function.');
-    return { said, values: changed, browser };
+    return { said, values: changed, browser, captcha };
 }
 /// A form button: a web page to open, or a script run with the form's values.
 function signInAction(values, action) {
     const text = String(action ?? '').trim();
     if (isWebAddress(text)) return { said: [], values: null, open: text };
-    const { said, values: changed, browser } = signInRun(text, stringMap(values));
-    return { said, values: changed, browser };
+    const { said, values: changed, browser, captcha } = signInRun(text, stringMap(values));
+    return { said, values: changed, browser, captcha };
 }
 
 // --- Entry points (NovelRuntime.swift) --------------------------------------------------------
@@ -2343,8 +2410,10 @@ globalThis.__legado = {
         return analyzeBookList(performChecked(request, { ruleData }), ruleData, request, false).map(b => b.toNovel());
     }, budget),
     info: (value, budget) => run(() => { const book = bookInfo(bookFrom(value)); keepBook(book); return book.toNovel(); }, budget),
-    toc: (value, budget) => run(() => {
+    toc: (value, fresh, budget) => run(() => {
         let book = bookFrom(value);
+        // When the book page is the contents, a shelf check must not reuse its last visit.
+        if (fresh) { infoHtml.delete(book.bookUrl); tocHtml.delete(book.bookUrl); }
         if (!book.tocUrl) book = bookInfo(book);
         const chapters = chapterList(book).map(c => c.toNovel());
         keepBook(book);
@@ -2357,8 +2426,28 @@ globalThis.__legado = {
         const next = nextValue && nextValue.url ? nextValue.url : null;
         const text = chapterContent(book, chapter, next);
         keepBook(book);
-        const paragraphs = String(text).split(/\r?\n/).map(line => line.replace(/<img[^>]*>/gi, '').replace(/^[\s　 ]+|[\s　 ]+$/g, '')).filter(Boolean);
-        return { title: String(chapter.title ?? ''), paragraphs, variables: stringMap(chapter.variableMap) };
+        // Illustrations (#3584): an <img> the formatter kept becomes a marker paragraph where it stood, with its
+        // address and headers beside the text, as an imported EPUB's do. Icon fonts use the marker's character too:
+        // the text's own ones go first. The formatter's `src` may hold quotes (`url,{"headers":{…}}`), so its exact
+        // form is matched before any other.
+        const images = [];
+        let shared = null;
+        const marked = String(text).replace(/\uE000/g, '').replace(/<img src="([^>]*?)" alt="([^"]*)">|<img[^>]*\ssrc\s*=\s*["']([^"'>]*)["'][^>]*>/gi, (all, kept, alt, other) => {
+            const [address, options] = splitOptions(unescapeHtml(kept ?? other ?? '').trim());
+            if (!isAbsUrl(address) || images.length >= 100) return '';
+            // As Legado asks for a picture: the source's own headers, then the ones its address carries.
+            const own = options ? lenientJSON(options)?.headers : null;
+            const headers = { ...(shared ??= headerMap(false)) };
+            const given = typeof own === 'string' ? lenientJSON(own) : own;
+            if (given && typeof given === 'object') for (const [k, v] of Object.entries(given)) if (v != null) headers[k] = String(v);
+            images.push({ file: String(images.length), source: address, alt: unescapeHtml(alt ?? ''), url: address, headers });
+            return '\n\uE000\n';
+        });
+        const paragraphs = marked.split(/\r?\n/)
+            .map(line => line === '\uE000' ? line : line.replace(/<img[^>]*>/gi, '').trim())
+            .filter(Boolean);
+        return { title: String(chapter.title ?? ''), paragraphs,
+                 ...(images.length ? { images } : {}), variables: stringMap(chapter.variableMap) };
     }, budget),
     audio: (value, chapterValue, budget) => run(() => {
         const book = bookFrom(value);
@@ -2374,6 +2463,7 @@ globalThis.__legado = {
     logout: budget => run(() => signOut(), budget),
     // The cookies of a sign-in on the website, for the source's requests (Legado's WebViewLoginFragment).
     keepCookies: (url, text, budget) => run(() => { cookie.replaceCookie(String(url), String(text)); store.set('login', 'web', url); return signInResumed(String(url)); }, budget),
+    verificationCode: (code, budget) => run(() => signInCaptcha(String(code)), budget),
     // Debugging: a rule run on a text.
     rule: (rule, content, base) => run(() => new Analyzer({}).setContent(String(content), base).getStringList(String(rule))),
 };

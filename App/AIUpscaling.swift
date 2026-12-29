@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreImage
 import Metal
 import SwiftUI
 #if canImport(UIKit)
@@ -45,7 +46,7 @@ enum VideoUpscaler: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .apple: []
         case .anime4k: [AIUpscaler.anime4k.models(for: .video)] + (AIUpscaler.anime4k.lighterVideoModels.map { [$0] } ?? [])
-        case .waifu2x: [AIUpscaler.waifu2x.models(for: .video)] + VideoUpscaler.anime4k.chains
+        case .waifu2x: [AIUpscaler.waifu2x.chosenModels(for: .video)] + VideoUpscaler.anime4k.chains
         }
     }
 
@@ -76,6 +77,82 @@ enum VideoUpscaler: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// How much JPEG noise Waifu2x removes while it upscales (#4462). The CDN already carries every level's model
+/// (`waifu2x-art-scale2`, `waifu2x-art-noise1` … `noise3`), each about 1 MB, downloaded the first time it's chosen.
+enum Waifu2xDenoise: String, CaseIterable, Identifiable, Sendable {
+    case off, low, medium, high
+
+    static let key = "waifu2x.denoise"
+    var id: String { rawValue }
+
+    var modelID: String {
+        switch self {
+        case .off: "waifu2x-art-scale2"
+        case .low: "waifu2x-art-noise1"
+        case .medium: "waifu2x-art-noise2"
+        case .high: "waifu2x-art-noise3"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .off: L10n.text("Off")
+        case .low: L10n.text("Low")
+        case .medium: L10n.text("Medium")
+        case .high: L10n.text("High")
+        }
+    }
+
+    /// Level 1 by default, as before this choice existed: it removes JPEG and H.264 noise without flattening.
+    static var current: Waifu2xDenoise {
+        UserDefaults.standard.string(forKey: key).flatMap(Waifu2xDenoise.init(rawValue:)) ?? .low
+    }
+
+    @MainActor static func choose(_ denoise: Waifu2xDenoise) {
+        UserDefaults.standard.set(denoise.rawValue, forKey: key)
+        Task { try? await AIUpscaleModels.shared.prepare([denoise.modelID], retry: true) }
+    }
+}
+
+extension AIUpscaler {
+    /// `models(for:)`, with Waifu2x at the denoise level the user chose.
+    func chosenModels(for use: AIUpscaleUse) -> [String] {
+        self == .waifu2x ? [Waifu2xDenoise.current.modelID] : models(for: use)
+    }
+}
+
+/// The Waifu2x denoise level, shown where Waifu2x is the chosen upscaler (reader menu, Settings, Apple TV row cycles it).
+/// In Settings it is a row like the Upscaler row above it, led by its icon; in the reader's menu, a plain choice.
+struct Waifu2xDenoisePicker: View {
+    var settingsRow = false
+    // A dotted key: `@StoredSetting`, so the choice shows at once on iOS 17 too.
+    @StoredSetting(Waifu2xDenoise.key) private var stored = Waifu2xDenoise.low.rawValue
+
+    var body: some View {
+        let current = Waifu2xDenoise(rawValue: stored) ?? .low
+        let selection = Binding(get: { current }, set: { Waifu2xDenoise.choose($0) })
+        #if os(tvOS)
+        plain(selection)
+        #else
+        if settingsRow {
+            Picker(selection: selection) {
+                ForEach(Waifu2xDenoise.allCases) { Text($0.title).tag($0) }
+            } label: {
+                FormLabel(symbol: "dial.medium", tint: .purple, title: L10n.text("Denoise"))
+            }
+        } else {
+            plain(selection)
+        }
+        #endif
+    }
+
+    private func plain(_ selection: Binding<Waifu2xDenoise>) -> some View {
+        Picker(L10n.text("Denoise"), selection: selection) {
+            ForEach(Waifu2xDenoise.allCases) { Text($0.title).tag($0) }
+        }
+    }
+}
+
 /// Comic pages smaller than the screen upscaled with Anime4K or Waifu2x before they're shown (old scans read sharp).
 enum MangaPageUpscaling: String, CaseIterable, Identifiable, Sendable {
     case off, anime4k, waifu2x
@@ -97,8 +174,29 @@ enum MangaPageUpscaling: String, CaseIterable, Identifiable, Sendable {
         UserDefaults.standard.string(forKey: key).flatMap(MangaPageUpscaling.init(rawValue:)) ?? .off
     }
 
+    /// What separates decoded pages in the reader's cache: the choice, and Waifu2x's denoise level with it.
+    static var cacheTag: String {
+        let base = current == .waifu2x ? "waifu2x-\(Waifu2xDenoise.current.rawValue)" : current.rawValue
+        return MangaMosaicSmoothing.isOn ? base + "-smooth" : base
+    }
+
     /// Any GPU at all: pictures don't need the video pipeline's OS 26.
     static let available: Bool = MTLCreateSystemDefaultDevice() != nil
+}
+
+/// Softens the hard square edges of mosaic censor blocks on comic pages. It only smooths: nothing under a
+/// block is recovered, and the whole page softens a little with it, so it is off unless chosen.
+enum MangaMosaicSmoothing {
+    static let key = "manga.mosaicSmooth"
+    static var isOn: Bool { UserDefaults.standard.bool(forKey: key) }
+}
+
+/// The reader menu's switch for `MangaMosaicSmoothing`, under the Upscale Pages choice.
+struct MangaMosaicSmoothingToggle: View {
+    @StoredSetting(MangaMosaicSmoothing.key) private var smooth = false
+    var body: some View {
+        Toggle(isOn: $smooth) { Label(L10n.text("Smooth Mosaic Blocks"), menuIcon: "wand.and.sparkles") }
+    }
 }
 
 /// The player's own Sharper Picture control: Off, or which upscaler (Apple, Anime4K, Waifu2x), the same two settings
@@ -142,77 +240,93 @@ enum PlayerUpscaling {
 struct PlayerUpscalerMenu: View {
     @AppStorage(VideoEnhancement.upscaleKey) private var upscales = false
     @AppStorage(VideoUpscaler.key) private var stored = ""
+    /// The choices alone, as a list on the player panel's page (`PlayerPanel`).
+    var inline = false
 
     var body: some View {
         if PlayerUpscaling.offersChoice {
             let chosen: VideoUpscaler? = upscales ? VideoUpscaler.stored(stored) : nil
-            Menu {
-                Picker(L10n.text("Sharper Picture"), selection: Binding(get: { chosen }, set: { PlayerUpscaling.choose($0) })) {
-                    Text(L10n.text("Off")).tag(VideoUpscaler?.none)
-                    ForEach(VideoUpscaler.choices) { Text($0.title).tag(Optional($0)) }
-                }
-                .pickerStyle(.inline)
+            let picker = Picker(L10n.text("Sharper Picture"), selection: Binding(get: { chosen }, set: { PlayerUpscaling.choose($0) })) {
+                Text(L10n.text("Off")).tag(VideoUpscaler?.none)
+                ForEach(VideoUpscaler.choices) { Text($0.title).tag(Optional($0)) }
+            }
+            .pickerStyle(.inline)
+            if inline { picker } else { Menu {
+                picker
             } label: {
                 Label {
                     Text(L10n.text("Sharper Picture"))
                     Text(chosen?.title ?? L10n.text("Off"))
                 } icon: { MenuIcon.image("wand.and.sparkles") }
-            }
+            } }
         } else {
             Toggle(isOn: $upscales) { Label(L10n.text("Sharper Picture"), menuIcon: "wand.and.sparkles") }
         }
     }
 }
 
-/// Upscales comic pages, one at a time (a page's feature maps take a few hundred MB, and the GPU does one at a time
-/// anyway). A page waits for its models to download, shown as it is meanwhile.
+/// The worker owns the lazy engine and Core Image context. Its synchronous GPU work
+/// leaves the queue free to handle cancellations and promote the page on screen.
 actor MangaPageEnhancer {
-    static let shared = MangaPageEnhancer()
-    private var engine: AIUpscaleEngine?
-    /// Runs by picture: a page turned to while it is being upscaled ahead waits for that run rather than starting another.
-    private var running: [ObjectIdentifier: Task<CGImage?, Never>] = [:]
-
-    /// `image` upscaled to the `width` the reader decodes pages at (the screen and room to zoom) with the reader's choice, or nil when it needs none, isn't
-    /// chosen, or can't be done (the model download failed; too big a page).
-    func enhance(_ image: CGImage, width: CGFloat) async -> CGImage? {
-        let id = ObjectIdentifier(image)
-        if let run = running[id] { return await run.value }
-        let run = Task { await self.run(image, width: width) }
-        running[id] = run
-        let result = await run.value
-        running[id] = nil
-        return result
+    private static let worker = MangaPageEnhancer()
+    static let shared = MangaEnhancementQueue(currentTag: { MangaPageUpscaling.cacheTag }) { image, width, tag, stage in
+        await worker.run(image, width: width, tag: tag, stage: stage)
     }
 
-    private func run(_ image: CGImage, width: CGFloat) async -> CGImage? {
-        guard let upscaler = MangaPageUpscaling.current.upscaler, width > 0,
-              CGFloat(image.width) < width * 0.85, image.width * image.height <= 3_000_000 else { return nil }
-        let ids = upscaler.models(for: .pages)
+    private lazy var context = CIContext()
+    private var engine: AIUpscaleEngine?
+
+    private func run(_ image: CGImage, width: CGFloat, tag: String, stage: MangaEnhancementQueue.Stage) async -> MangaEnhancementQueue.Output? {
+        guard tag == MangaPageUpscaling.cacheTag, width > 0, image.width * image.height <= 3_000_000 else { return nil }
+        // Smoothing first, so an upscaler sharpens the softened blocks instead of their hard edges. It runs
+        // whether or not upscaling does, and on pages already screen-sized that upscaling would skip.
+        let page = stage == .original && MangaMosaicSmoothing.isOn ? smoothed(image) ?? image : image
+        guard let upscaler = MangaPageUpscaling.current.upscaler,
+              CGFloat(page.width) < width * 0.85 else {
+            return page === image ? nil : (page, .smoothed)
+        }
+        let ids = upscaler.chosenModels(for: .pages)
         do {
             // The first page after choosing an upscaler waits for its model (shown as it is meanwhile); the pages
             // waiting with it share the one download.
             var files = ids.compactMap(AIUpscaleModels.installed)
             if files.count != ids.count { files = try await AIUpscaleModels.shared.prepare(ids) }
-            guard MangaPageUpscaling.current.upscaler == upscaler else { return nil }
+            guard tag == MangaPageUpscaling.cacheTag else { return nil }
             if engine == nil { engine = try AIUpscaleEngine() }
             guard let engine else { return nil }
             let start = ContinuousClock.now
-            var result = try engine.upscale(image, models: files)
+            var result = try engine.upscale(page, models: files)
             // A page under half the screen's width (old 600 px scans on a 1290 px phone) goes through twice.
             if CGFloat(result.width) < width * 0.75, result.width * result.height <= 6_000_000 {
                 result = try engine.upscale(result, models: files)
             }
-            guard Self.looksAlike(result, image) else {
+            guard Self.looksAlike(result, page) else {
                 Diagnostics.shared.record(.warning, "manga", "page upscaling with \(ids.joined(separator: "+")) gave a different picture, page kept as it is")
-                return nil
+                return page === image ? nil : (page, .smoothed)
             }
             let shown = Self.scaled(result, toWidth: min(width, CGFloat(result.width)))
-            Diagnostics.shared.record(.debug, "manga", "upscaled page \(image.width)x\(image.height) to \(result.width)x\(result.height) with \(ids.joined(separator: "+")) in \((ContinuousClock.now - start).formatted(.units(allowed: [.milliseconds])))")
-            return shown
+            Diagnostics.shared.record(.debug, "manga", "upscaled page \(page.width)x\(page.height) to \(result.width)x\(result.height) with \(ids.joined(separator: "+")) in \((ContinuousClock.now - start).formatted(.units(allowed: [.milliseconds])))")
+            return shown.map { ($0, .upscaled) }
         } catch {
             Diagnostics.shared.record(.warning, "manga", "page upscaling failed: \(Diagnostics.describe(error))")
-            return nil
+            return page === image ? nil : (page, .smoothed)
         }
+    }
+
+    /// The page with mosaic block edges softened: edge-preserving noise reduction keeps lines and lettering,
+    /// and a little gaussian blur blended over it takes the square corners off flat blocks. One Core Image
+    /// pass at the decoded size, on the same one-at-a-time queue as upscaling, so turning pages waits no
+    /// longer than it already does for a sharper page; the result is kept in the reader's decoded cache.
+    private func smoothed(_ image: CGImage) -> CGImage? {
+        let input = CIImage(cgImage: image)
+        guard let reduced = CIFilter(name: "CINoiseReduction", parameters: [
+            kCIInputImageKey: input, "inputNoiseLevel": 0.09, "inputSharpness": 0.35])?.outputImage,
+              let blurred = CIFilter(name: "CIGaussianBlur", parameters: [
+            kCIInputImageKey: reduced, kCIInputRadiusKey: min(6, max(2, Double(image.width) / 220))])?.outputImage,
+              let blended = CIFilter(name: "CIDissolveTransition", parameters: [
+            kCIInputImageKey: reduced, kCIInputTargetImageKey: blurred, kCIInputTimeKey: 0.35])?.outputImage
+        else { return nil }
+        return context.createCGImage(blended.cropped(to: input.extent), from: input.extent)
     }
 
     /// A result whose average colour is far from the page's is a failed run (a black page from a GPU or Neural Engine
@@ -279,19 +393,44 @@ struct AIModelStatus: View {
     }
 }
 
-#if !os(tvOS)
 /// Over the comic reader while Upscale Pages waits for its model: how far the download has got, why it failed with Try
 /// Again, and for a moment once the model is here, that the pages are being upscaled with it. Before, a model that didn't
 /// download only left pages as they were, and nothing said so.
 struct MangaUpscaleModelBanner: View {
     @StoredSetting(MangaPageUpscaling.key) private var stored = MangaPageUpscaling.off.rawValue
+    /// AI Coloring's model is spoken for here too, once the viewer switched it on.
+    var colors = false
+    /// And what reads pages for Translate Page.
+    var translates = false
+    @State private var wantsColors = false
+    @State private var wantsText = false
+    var body: some View {
+        VStack(spacing: 8) {
+            if let upscaler = (MangaPageUpscaling(rawValue: stored) ?? .off).upscaler {
+                MangaModelBanner(ids: upscaler.chosenModels(for: .pages), name: upscaler.title, ready: L10n.text("Upscaling pages with %@", upscaler.title))
+            }
+            // Stays after a failure switched coloring off: that is when it is needed.
+            if wantsColors {
+                MangaModelBanner(ids: [MangaColorModel.modelID], name: L10n.text("AI Coloring"), ready: L10n.text("Coloring pages on this device"))
+            }
+            if wantsText {
+                MangaModelBanner(ids: [MangaTextModel.modelID], name: L10n.text("Text Recognition"), ready: L10n.text("Reading pages on this device"))
+            }
+        }
+        .onChange(of: colors, initial: true) { _, on in if on, MangaColoringEngine.current == .device { wantsColors = true } }
+        .onChange(of: translates, initial: true) { _, on in if on { wantsText = true } }
+    }
+}
+
+private struct MangaModelBanner: View {
+    let ids: [String]
+    let name: String
+    let ready: String
     @State private var arrived = false
     /// The failure closed with its X: hidden until the state changes (Try Again from Settings, or another failure).
     @State private var dismissed = false
 
     var body: some View {
-        if let upscaler = (MangaPageUpscaling(rawValue: stored) ?? .off).upscaler {
-            let ids = upscaler.models(for: .pages)
             let state = AIUpscaleModels.shared.state(of: ids)
             Group {
                 switch state {
@@ -304,15 +443,17 @@ struct MangaUpscaleModelBanner: View {
                         }
                         .frame(width: 16, height: 16)
                         .animation(.linear(duration: 0.2), value: done)
-                        Text(L10n.text("Downloading the %@ model… %@", upscaler.title, done.formatted(.percent.precision(.fractionLength(0)))))
+                        Text(L10n.text("Downloading the %@ model… %@", name, done.formatted(.percent.precision(.fractionLength(0)))))
                             .monospacedDigit()
                     }
                 case .failed(let message) where !dismissed:
                     banner {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(L10n.text("Couldn't download the %@ model", upscaler.title))
+                            Text(L10n.text("Couldn't download the %@ model", name))
                             Text(message).font(.caption2).foregroundStyle(.white.opacity(0.65)).lineLimit(2)
                         }
+                        // On Apple TV the remote stays with the page and its bar: switching the feature on again tries again.
+                        #if !os(tvOS)
                         Button { retry(ids) } label: {
                             Label(L10n.text("Try Again"), systemImage: "arrow.clockwise").fixedSize()
                         }
@@ -325,12 +466,16 @@ struct MangaUpscaleModelBanner: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(L10n.text("Close"))
+                        #endif
                     }
+                    #if os(tvOS)
+                    .task { try? await Task.sleep(for: .seconds(8)); if !Task.isCancelled { dismissed = true } }
+                    #endif
                 default:
                     if arrived {
                         banner {
                             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                            Text(L10n.text("Upscaling pages with %@", upscaler.title))
+                            Text(ready)
                         }
                     }
                 }
@@ -355,7 +500,6 @@ struct MangaUpscaleModelBanner: View {
                 arrived = true
                 Task { try? await Task.sleep(for: .seconds(3)); arrived = false }
             }
-        }
     }
 
     private func retry(_ ids: [String]) {
@@ -365,15 +509,28 @@ struct MangaUpscaleModelBanner: View {
     private func banner<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         HStack(spacing: 10) { content() }
             .font(.footnote.weight(.semibold)).foregroundStyle(.white)
+            #if os(tvOS)
+            .padding(.horizontal, 28).padding(.vertical, 14).frame(minHeight: 66)
+            #else
             .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 8).frame(minHeight: 40)
+            #endif
             // Dark glass: white words stay readable over a white page.
+            #if os(tvOS)
+            .glassSurface(GlassStyle.regular.tint(.black.opacity(0.45)), in: Capsule())
+            #else
             .glassOrFill(.regular.tint(.black.opacity(0.45)), Color.black.opacity(0.75), in: Capsule())
+            #endif
             .environment(\.colorScheme, .dark)
+            #if os(tvOS)
+            .frame(maxWidth: 1000)
+            #else
             .frame(maxWidth: 440)
+            #endif
             .padding(.horizontal, 16)
     }
 }
 
+#if !os(tvOS)
 /// Settings › Picture, under Sharper Picture: which upscaler (iPhone, iPad, Mac).
 struct VideoUpscalerPicker: View {
     @AppStorage(VideoUpscaler.key) private var stored = ""
@@ -386,6 +543,7 @@ struct VideoUpscalerPicker: View {
             } label: {
                 FormLabel(symbol: "cpu", tint: .purple, title: L10n.text("Upscaler"), subtitle: current.note)
             }
+            if current == .waifu2x { Waifu2xDenoisePicker(settingsRow: true) }
             if current != .apple { AIModelStatus(ids: current.modelIDs) }
         }
     }
@@ -402,11 +560,13 @@ struct MangaPageUpscalingPicker: View {
         Picker(L10n.text("Upscale Pages"), selection: Binding(get: { current }, set: { stored = $0.rawValue; prepare($0) })) {
             ForEach(MangaPageUpscaling.allCases) { Text($0.title).tag($0) }
         }
+        if current == .waifu2x { Waifu2xDenoisePicker() }
+        MangaMosaicSmoothingToggle()
     }
 
     private func prepare(_ choice: MangaPageUpscaling) {
         guard let upscaler = choice.upscaler else { return }
-        Task { try? await AIUpscaleModels.shared.prepare(upscaler.models(for: .pages), retry: true) }
+        Task { try? await AIUpscaleModels.shared.prepare(upscaler.chosenModels(for: .pages), retry: true) }
     }
 }
 
@@ -442,12 +602,37 @@ struct TVMangaUpscalingRow: View {
         if MangaPageUpscaling.available {
             let current = MangaPageUpscaling(rawValue: pages) ?? .off
             TVSettingsAction(title: L10n.text("Upscale Pages"), value: current.title,
-                             busy: current.upscaler.map { TVUpscalerRows.busy($0.models(for: .pages)) } ?? false) {
+                             busy: current.upscaler.map { TVUpscalerRows.busy($0.chosenModels(for: .pages)) } ?? false) {
                 let all = MangaPageUpscaling.allCases
                 let next = all[((all.firstIndex(of: current) ?? 0) + 1) % all.count]
                 pages = next.rawValue
-                if let upscaler = next.upscaler { Task { try? await AIUpscaleModels.shared.prepare(upscaler.models(for: .pages), retry: true) } }
+                if let upscaler = next.upscaler { Task { try? await AIUpscaleModels.shared.prepare(upscaler.chosenModels(for: .pages), retry: true) } }
             }
+            if current == .waifu2x { TVWaifu2xDenoiseRow() }
+        }
+    }
+}
+
+/// What colours pages on Apple TV, for the same reason: a network on it, or the viewer's own API key.
+struct TVMangaColoringRow: View {
+    @StoredSetting(MangaColoringEngine.key) private var engine = MangaColoringEngine.device
+    var body: some View {
+        TVSettingsAction(title: L10n.text("AI Coloring"), value: engine.title, busy: TVUpscalerRows.busy([MangaColorModel.modelID])) {
+            engine = engine == .device ? .service : .device
+        }
+    }
+}
+
+/// The Waifu2x denoise level on Apple TV: each press moves to the next level, as the other TV settings rows do.
+struct TVWaifu2xDenoiseRow: View {
+    @StoredSetting(Waifu2xDenoise.key) private var stored = Waifu2xDenoise.low.rawValue
+
+    var body: some View {
+        let current = Waifu2xDenoise(rawValue: stored) ?? .low
+        TVSettingsAction(title: L10n.text("Denoise"), value: current.title,
+                         busy: TVUpscalerRows.busy([current.modelID])) {
+            let all = Waifu2xDenoise.allCases
+            Waifu2xDenoise.choose(all[((all.firstIndex(of: current) ?? 0) + 1) % all.count])
         }
     }
 }

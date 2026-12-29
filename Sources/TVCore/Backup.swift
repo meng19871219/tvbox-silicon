@@ -16,7 +16,8 @@ public struct BackupDocument: Codable, Sendable, Equatable {
     /// 3: the subtitle sources (`subtitleSources`, #6073).
     /// 4: more preferences, and the keys each settings list was read from (`settingsKeys`, #6342).
     /// 5: each music extension's Allow answer (`BackupScript.access`, #7304).
-    public static let currentVersion = 5
+    /// 6: each other profile's own comics (`ProfileBackup.comics`, #7714, #7700); the main profile's stay where they were.
+    public static let currentVersion = 6
     /// The first version whose music extensions carry their Allow answer: in an older one, none is no answer.
     public static let extensionAccessVersion = 5
 
@@ -40,8 +41,8 @@ public struct BackupDocument: Codable, Sendable, Equatable {
     public var bookLists: [BackupBookList] = []
     /// Book sources switched against their list's default, by source key.
     public var bookSwitches: [String: Bool] = [:]
-    /// Comic source lists with the names the viewer gave them (#3501); an older backup's bare
-    /// addresses still read, as `MangaRepository` decodes both.
+    /// The main profile's comic source lists with the names the viewer gave them (#3501); an older backup's bare
+    /// addresses still read, as `MangaRepository` decodes both. Other profiles' are in their `ProfileBackup.comics`.
     public var comicRepositories: [MangaRepository] = []
     public var comicSources: [BackupScript] = []
     public var livePluginSources: [BackupLiveSource] = []
@@ -49,11 +50,16 @@ public struct BackupDocument: Codable, Sendable, Equatable {
     /// The bookshelf with where each book was left (#2165): how a Mac, which has no iCloud, carries reading to an iPhone.
     /// Without the books' blurbs and their sources' variables, which can hold a source's session, as sync carries them.
     public var bookShelf: [NovelLibrary.ShelfBook] = []
+    /// The main profile's comic favorites (#7714: each profile has its own; the others' are in `ProfileBackup.comics`).
     public var comicFavorites: [MangaLibrary.Favorite] = []
     /// Continue Reading for comics: where reading stopped in each.
     public var comicHistory: [MangaLibrary.Progress] = []
     /// Danmaku servers asked in order, addresses only: one with a private token in its path is left out.
     public var danmakuServers: [String] = []
+    /// The names given to those servers (#5546), by address; none for a server left out of `danmakuServers`. Nil in a
+    /// backup from before servers could be named, which then leaves this device's names as they are, even on Replace;
+    /// an empty dictionary is a backup made with them cleared, which Replace clears here too.
+    public var danmakuServerNames: [String: String]?
     /// The subtitle sources: the app's own by key with their switch, and added ones with their script, so one added
     /// from a file restores too. Their keys stay in the Keychain and are entered again. Nil in a backup from before
     /// they were kept (#6073), which then leaves this device's sources as they are, even on Replace.
@@ -70,7 +76,7 @@ public struct BackupDocument: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case format, version, created, device, appVersion, profiles, settings, servers, musicSources, musicExtensions, bookLists,
              bookSwitches, comicRepositories, comicSources, livePluginSources, livePlugins, bookShelf, comicFavorites, comicHistory,
-             danmakuServers, subtitleSources, settingsKeys, parts
+             danmakuServers, danmakuServerNames, subtitleSources, settingsKeys, parts
     }
 
     /// Every field may be missing (an older document) and every list item may be unreadable (a newer build's): what can be
@@ -98,6 +104,7 @@ public struct BackupDocument: Codable, Sendable, Equatable {
         comicFavorites = c.lossy(.comicFavorites)
         comicHistory = c.lossy(.comicHistory)
         danmakuServers = c.lossy(.danmakuServers)
+        danmakuServerNames = c.contains(.danmakuServerNames) ? c.lossyMap(.danmakuServerNames) : nil
         subtitleSources = c.contains(.subtitleSources) ? c.lossy(.subtitleSources) : nil
         settingsKeys = c.contains(.settingsKeys) ? c.lossy(.settingsKeys) : nil
         parts = c.contains(.parts) ? c.lossy(.parts) : nil
@@ -124,14 +131,21 @@ public struct BackupDocument: Codable, Sendable, Equatable {
     public var summary: BackupSummary {
         BackupSummary(profiles: profiles.count,
                       subscriptions: profiles.reduce(0) { $0 + $1.subscriptions.count },
-                      favorites: profiles.reduce(0) { $0 + $1.favorites.count + $1.musicCollections.count + $1.playlists.count },
+                      favorites: profiles.reduce(0) { $0 + $1.favorites.count + $1.musicCollections.count + $1.playlists.count + ($1.videoPlaylists?.count ?? 0) },
                       history: profiles.reduce(0) { $0 + $1.history.count },
                       followed: profiles.reduce(0) { $0 + $1.followedShows.count + $1.followedTitles.count },
-                      sources: musicSources.count + musicExtensions.count + bookLists.count + comicRepositories.count + comicSources.count
+                      sources: musicSources.count + musicExtensions.count + bookLists.count + comicSourceCount
                         + livePluginSources.count + livePlugins.count + danmakuServers.count + (subtitleSources?.count ?? 0),
                       servers: servers.count,
                       books: bookShelf.count,
-                      comics: Set(comicFavorites.map(\.id) + comicHistory.map(\.id)).count)
+                      comics: comicCount)
+    }
+
+    /// The comics on every profile's shelf (#7714): the main profile's, then each other's.
+    public var comicCount: Int { mainComics.comicCount + profiles.reduce(0) { $0 + ($1.comics?.comicCount ?? 0) } }
+    /// Every profile's comic sources and source lists (#7700).
+    public var comicSourceCount: Int {
+        mainComics.sourceCount + profiles.reduce(0) { $0 + ($1.comics?.sourceCount ?? 0) }
     }
 }
 
@@ -159,11 +173,16 @@ public struct ProfileBackup: Codable, Sendable, Equatable {
     /// Liked artists (#5389); nil in a backup from before they were kept, which then leaves this device's as they are.
     public var musicArtists: [MusicLikedArtist]?
     public var playlists: [MusicPlaylist] = []
+    /// Video playlists (#6024); nil in a backup from before them, which then leaves this device's as they are.
+    public var videoPlaylists: [VideoPlaylist]?
     public var history: [PlaybackHistoryEntry] = []
     public var followedShows: [FollowedShow] = []
     public var followedTitles: [FollowedTitle] = []
     public var pinnedSources: [String] = []
     public var hiddenSources: [String] = []
+    /// Sources whose titles are kept out of Playback History only (`HiddenHistorySources`, #4497); nil in a backup from
+    /// before they were kept, which then leaves this device's as they are, even on Replace.
+    public var hiddenHistorySources: [String]?
     /// Global Search's own sources (`SearchSources`): the rule's raw value and its list.
     public var searchSourcesMode = SearchSources.Mode.except.rawValue
     public var searchSources: [String] = []
@@ -190,13 +209,16 @@ public struct ProfileBackup: Codable, Sendable, Equatable {
     public var settings: [String: BackupValue] = [:]
     /// The keys `settings` was read from; nil in a backup from before (#6342), whose list was shorter.
     public var settingsKeys: [String]?
+    /// The profile's own comics (#7714, #7700). Nil for the main profile, whose comics are the document's own fields where
+    /// every build reads them, and in a backup from before profiles had their own (version 5 and older).
+    public var comics: ProfileComics?
 
     public init(id: String, name: String) { self.id = id; self.name = name }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, subscriptions, importedFiles, favorites, ownSongs, favoritesOrder, favoriteFolders, favoritePins, musicCollections, musicArtists, playlists, history, followedShows, followedTitles,
-             pinnedSources, hiddenSources, searchSourcesMode, searchSources, hiddenLiveSources, sourceOrder, sourceOrderOn, watchNowRows,
-             watchNowHidden, sourceGroups, sourceAliases, pinnedTabs, tabOrder, hiddenTabs, settings, settingsKeys
+        case id, name, subscriptions, importedFiles, favorites, ownSongs, favoritesOrder, favoriteFolders, favoritePins, musicCollections, musicArtists, playlists, videoPlaylists, history, followedShows, followedTitles,
+             pinnedSources, hiddenSources, hiddenHistorySources, searchSourcesMode, searchSources, hiddenLiveSources, sourceOrder, sourceOrderOn, watchNowRows,
+             watchNowHidden, sourceGroups, sourceAliases, pinnedTabs, tabOrder, hiddenTabs, settings, settingsKeys, comics
     }
 
     public init(from decoder: Decoder) throws {
@@ -213,17 +235,19 @@ public struct ProfileBackup: Codable, Sendable, Equatable {
         musicCollections = c.lossy(.musicCollections)
         musicArtists = c.contains(.musicArtists) ? c.lossy(.musicArtists) : nil
         playlists = c.lossy(.playlists)
+        videoPlaylists = c.contains(.videoPlaylists) ? c.lossy(.videoPlaylists) : nil
         history = c.lossy(.history)
         followedShows = c.lossy(.followedShows)
         followedTitles = c.lossy(.followedTitles)
         pinnedSources = c.lossy(.pinnedSources)
         hiddenSources = c.lossy(.hiddenSources)
+        hiddenHistorySources = c.contains(.hiddenHistorySources) ? c.lossy(.hiddenHistorySources) : nil
         searchSourcesMode = c.value(.searchSourcesMode, SearchSources.Mode.except.rawValue)
         searchSources = c.lossy(.searchSources)
         hiddenLiveSources = c.lossy(.hiddenLiveSources)
         sourceOrder = c.lossy(.sourceOrder)
         sourceOrderOn = c.value(.sourceOrderOn, false)
-        watchNowRows = c.lossy(.watchNowRows)
+        watchNowRows = WatchNowLayout.normalized(c.lossy(.watchNowRows))
         watchNowHidden = c.contains(.watchNowHidden) ? c.lossy(.watchNowHidden) : nil
         sourceGroups = c.contains(.sourceGroups) ? c.lossy(.sourceGroups) : nil
         sourceAliases = c.contains(.sourceAliases) ? c.lossyMap(.sourceAliases) : nil
@@ -232,6 +256,7 @@ public struct ProfileBackup: Codable, Sendable, Equatable {
         hiddenTabs = c.contains(.hiddenTabs) ? c.lossy(.hiddenTabs) : nil
         settings = c.lossyMap(.settings)
         settingsKeys = c.contains(.settingsKeys) ? c.lossy(.settingsKeys) : nil
+        comics = c.contains(.comics) ? try? c.decode(ProfileComics.self, forKey: .comics) : nil
     }
 }
 
@@ -242,15 +267,20 @@ public struct BackupServer: Codable, Sendable, Equatable {
     public var root: String
     public var username: String
     public var kind: AListServer.Kind?
+    /// Its other address (#2552); nil in backups from before servers had one.
+    public var backupAddress: String?
 
     public init(_ server: AListServer) {
         name = server.name; address = BackupScrubber.withoutAccount(server.address); root = server.root
         username = server.username; kind = server.kind
+        backupAddress = server.backupAddress.map(BackupScrubber.withoutAccount)
     }
 
     /// The server to save: its passwords are asked for again when it is opened.
     public var server: AListServer {
-        AListServer(name: name, address: address, root: root, username: username, kind: kind)
+        var server = AListServer(name: name, address: address, root: root, username: username, kind: kind)
+        server.backupAddress = backupAddress
+        return server
     }
 }
 
@@ -376,11 +406,12 @@ public enum BackupSettings {
     /// Each profile's own, kept in its defaults.
     public static let profileKeys: [String: BackupValue.Kind] = [
         "autoPlayNextEpisode": .bool, "launchSection": .string, "liveGuideAddresses": .map,
+        RecommendationSource.launchKey: .string,
         // Playback's next-episode precache is a profile preference too: the store restores these three from
         // defaults after a restore, so they must be carried in the backup or the old device's values survive (#3656).
         "precacheNextEpisode": .bool, "precacheNextMegabytes": .int, "precacheNextProgress": .int,
         // The prefix in minutes since #4166; the megabytes stay readable from older backups and do nothing.
-        "precacheNextMinutes": .int,
+        "precacheNextMinutes": .int, StreamPrecache.capKey: .int,
     ]
     /// The profile keys every backup before `settingsKeys` (#6342) held: Replace clears only these when such a
     /// backup lacks one. A key added since is left as this device has it.

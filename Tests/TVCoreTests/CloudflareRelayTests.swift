@@ -101,6 +101,67 @@ import Testing
         #expect(condition())
     }
 
+    /// A comic request carrying an earned clearance (#7926): the earned ticket and its User-Agent replace the
+    /// source's own, other cookies the source named stay, and the ticket lands in the jar for later pages.
+    @Test func aClearanceReplacesTheSourcesTicketAndAgentOnAComicRequest() {
+        let jar = MangaCookieJar(vault: SecretVault(store: MemorySecretStore(), account: "comic-cookies-test", legacyFile: nil))
+        var request = MangaHTTP.Request(url: URL(string: "https://www.comicbox.xyz/comic/1")!)
+        request.headers = ["User-Agent": "Chrome", "Cookie": "cf_clearance=stale; session=keep"]
+        let clearance = CloudflareClearance(domain: "comicbox.xyz", cookies: ["cf_clearance": "earned"],
+                                            userAgent: "Safari", expires: Date().addingTimeInterval(3600))
+        MangaHTTP.applyClearance(clearance, to: &request, jar: jar)
+        #expect(request.headers["User-Agent"] == "Safari")
+        #expect(request.headers["Cookie"] == "session=keep")
+        #expect(jar.cookies(for: request.url).map(\.value) == ["earned"])
+        // The check is recognised on a comic answer the same way as on a relayed one.
+        let check = HTTPURLResponse(url: request.url, statusCode: 403, httpVersion: nil,
+                                    headerFields: ["cf-mitigated": "challenge"])!
+        #expect(MangaHTTP.isChallenge(check, Data()))
+        let page = HTTPURLResponse(url: request.url, statusCode: 200, httpVersion: nil, headerFields: [:])!
+        #expect(!MangaHTTP.isChallenge(page, Data("ok".utf8)))
+        // A page that loaded under a path holding "challenge" is not the check either, whatever
+        // header rides along: the relay's statuses (403/429/503) gate the comic side too, so a
+        // loaded page never sends the viewer through a check that forgets the earned clearance.
+        let loaded = HTTPURLResponse(url: URL(string: "https://www.comicbox.xyz/challenge/1")!, statusCode: 200,
+                                     httpVersion: nil, headerFields: ["cf-mitigated": "challenge"])!
+        #expect(!MangaHTTP.isChallenge(loaded, Data("ok".utf8)))
+        let redirected = HTTPURLResponse(url: URL(string: "https://www.comicbox.xyz/cdn-cgi/challenge-platform/x")!,
+                                         statusCode: 503, httpVersion: nil, headerFields: [:])!
+        #expect(MangaHTTP.isChallenge(redirected, Data()))
+        let opened = HTTPURLResponse(url: redirected.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!
+        #expect(MangaHTTP.isChallenge(opened, Data()))
+    }
+
+    /// MangaDex sends a browser's request on to a check page of its own, which loads (200). It is asked again as a
+    /// plain client, without being taken for a Cloudflare check.
+    @Test func aMoveToTheSitesOwnCheckIsNoticed() {
+        func page(_ url: String) -> HTTPURLResponse { HTTPURLResponse(url: URL(string: url)!, statusCode: 200, httpVersion: nil, headerFields: [:])! }
+        let asked = URL(string: "https://api.mangadex.org/manga?limit=1")!
+        let check = page("https://mangadex.org/edge/challenge?src=abc")
+        #expect(MangaHTTP.movedToCheck(asked, check))
+        #expect(!MangaHTTP.isChallenge(check, Data()))
+        #expect(!MangaHTTP.movedToCheck(asked, page(asked.absoluteString)))
+        #expect(!MangaHTTP.movedToCheck(asked, page("https://api.mangadex.org/comic/challenge-1")))
+        #expect(!MangaHTTP.movedToCheck(URL(string: "https://a.com/challenge")!, page("https://www.a.com/challenge")))
+    }
+
+    /// A global search's check stays out of sight (#8126), and its failure doesn't refuse the site: opening the
+    /// source by hand afterwards asks again, in sight. That check failing does refuse it, as before.
+    @Test func aSearchCheckStaysOutOfSightAndDoesNotRefuseTheSite() async {
+        let solver = RefusingSolver()
+        CloudflareRelay.install(solver)
+        defer { CloudflareRelay.install(nil) }
+        let relay = CloudflareRelay(file: FileManager.default.temporaryDirectory.appendingPathComponent("cloudflare-\(UUID().uuidString).json"))
+        let url = URL(string: "https://example.com/")!
+        await relay.searchBegan()
+        #expect(await relay.solve(host: "example.com", url: url) == nil)
+        await relay.searchEnded()
+        #expect(await relay.solve(host: "example.com", url: url) == nil)
+        #expect(solver.presents == [false, true])
+        #expect(await relay.solve(host: "example.com", url: url) == nil)
+        #expect(solver.presents == [false, true])  // refused: not asked again yet
+    }
+
     @Test func withoutASolverPythonIsGivenNoRelay() async {
         CloudflareRelay.install(nil)
         #expect(await CloudflareRelay(file: FileManager.default.temporaryDirectory.appendingPathComponent("none.json")).settings() == .null)
@@ -112,7 +173,7 @@ private final class HangingSolver: CloudflareSolving, @unchecked Sendable {
     private let lock = NSLock()
     private var started = 0, stopped = 0
     var counts: (started: Int, stopped: Int) { lock.withLock { (started, stopped) } }
-    func solve(url: URL, userAgent: String) async -> CloudflareClearance? {
+    func solve(url: URL, userAgent: String, present: Bool) async -> CloudflareClearance? {
         lock.withLock { started += 1 }
         try? await Task.sleep(for: .seconds(30))
         if Task.isCancelled { lock.withLock { stopped += 1 } }
@@ -120,6 +181,16 @@ private final class HangingSolver: CloudflareSolving, @unchecked Sendable {
     }
 }
 
+/// A check that never passes, recording whether each was allowed to come forward.
+private final class RefusingSolver: CloudflareSolving, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Bool] = []
+    var presents: [Bool] { lock.withLock { recorded } }
+    func solve(url: URL, userAgent: String, present: Bool) async -> CloudflareClearance? {
+        lock.withLock { recorded.append(present) }
+        return nil
+    }
+}
 
 /// A site on loopback: `/check` answers with Cloudflare's check, anything else with "ok".
 private final class SiteStub: @unchecked Sendable {

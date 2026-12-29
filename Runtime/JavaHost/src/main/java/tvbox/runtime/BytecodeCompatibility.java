@@ -17,7 +17,15 @@ public final class BytecodeCompatibility {
     // v19: interfaces with default or static methods are Java 8 class files (sx.jar's protobuf).
     // v20: stack map frames merge a class with its own superclass to that superclass, not Object (Dex2jar).
     // v21: unbounded CountDownLatch waits observe the host request's cancellation and deadline.
-    public static final String VERSION = "host-v21";
+    // v22: Tachiyomi (keiyoushi) sources run beside CatVod spiders; OkHttp 5, Kotlin host shim.
+    // v23: byte and short array data takes one to three bytes a value, so a long obfuscated method stays under the
+    // JVM's 65535 bytes. DEX2JAR_VERSION stays: other classes run the same, and LazyDexArchive converts the ones that
+    // were too long again.
+    // v24: a value the verifier would refuse is cast where it is used (TypeRepair), so its class loads.
+    // v25: java.sql's dates and exception are the host's own (tvbox.runtime.sql): no bundled runtime has that module.
+    // v27: a plugin that ends its process (System.exit, Runtime.exit or halt) fails its own call, not the app (PluginExit).
+    // v28: a plugin's own server doesn't call a plain body chunked, which iOS refuses (LoopbackReplies).
+    public static final String VERSION = "host-v28";
     // dex2jar's own output (the vendored com.googlecode classes, the dex2jar dependency, LazyDexArchive's
     // conversion), which LazyDexArchive keeps per class. Bump it, and VERSION, only when that output changes;
     // a change to the rewrite below needs VERSION alone. Tests/TVCoreTests/JavaHostVersionTests checks both.
@@ -28,12 +36,24 @@ public final class BytecodeCompatibility {
     private static final java.util.Set<String> classFields = java.util.Set.of("Ljava/lang/Object;", "Ljava/lang/Class;", "Ljava/io/Serializable;", "Ljava/lang/reflect/Type;",
         "Ljava/lang/reflect/GenericDeclaration;", "Ljava/lang/reflect/AnnotatedElement;");
 
+    // A class loader can't define java.* classes, so what plugins' JSON libraries name of java.sql (a Gson adapter for
+    // each date type, made when it starts) is renamed to stand-ins.
+    private static final java.util.Map<String, String> sql = java.util.stream.Stream.of("Date", "Time", "Timestamp", "SQLException", "Blob", "Clob")
+        .collect(java.util.stream.Collectors.toMap(name -> "java/sql/" + name, name -> "tvbox/runtime/sql/" + name));
+
+    private static byte[] withoutSQL(byte[] bytes) {
+        if (!new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1).contains("java/sql/")) return bytes;
+        ClassWriter writer = new ClassWriter(0);
+        new ClassReader(bytes).accept(new org.objectweb.asm.commons.ClassRemapper(writer, new org.objectweb.asm.commons.SimpleRemapper(Opcodes.ASM9, sql)), 0);
+        return writer.toByteArray();
+    }
+
     private static final String BRIDGES = "tvbox/runtime/generated/InterfaceCalls";
     private record CallSite(String owner, String name, String descriptor) { }
     private record InitialValue(String name, String descriptor, Object value) { }
 
     private static byte[] transform(byte[] bytes, java.util.Map<CallSite, String> bridges, String bridgeOwner) {
-        bytes = ConstructorRepair.repair(bytes);
+        bytes = TypeRepair.repair(ConstructorRepair.repair(withoutSQL(bytes)));
         ClassReader reader = new ClassReader(bytes);
         ClassWriter writer = new ClassWriter(reader, 0);
         // Dex's invoke-super may name the calling class itself (Pan.init calls `Pan->init` for its super). ART
@@ -65,7 +85,8 @@ public final class BytecodeCompatibility {
         boolean[] initializer = { false };
         reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
             @Override public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
-                super.visit(concreteInterface[0] ? Opcodes.V1_8 : version, access, name, signature, superName, interfaces);
+                // Obfuscators leave `final` on classes others extend (XBPQ$3 of merge/i/a): the JVM refuses those.
+                super.visit(concreteInterface[0] ? Opcodes.V1_8 : version, access & ~Opcodes.ACC_FINAL, name, signature, superName, interfaces);
             }
             // Dex gives any static field an initial value; a class file only primitives, and Strings in String
             // fields. The JVM refuses a class with any other ("Bad string initial value"), so dex2jar's String in
@@ -132,8 +153,22 @@ public final class BytecodeCompatibility {
                             super.visitMethodInsn(opcode, "tvbox/runtime/AndroidNativeRuntime", name, descriptor, false);
                             return;
                         }
+                        if (opcode == Opcodes.INVOKESTATIC && owner.equals("java/lang/System") && name.equals("exit") && descriptor.equals("(I)V")) {
+                            super.visitMethodInsn(opcode, "tvbox/runtime/PluginExit", "exit", descriptor, false);
+                            return;
+                        }
+                        if (opcode == Opcodes.INVOKEVIRTUAL && owner.equals("java/lang/Runtime") && (name.equals("exit") || name.equals("halt")) && descriptor.equals("(I)V")) {
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "tvbox/runtime/PluginExit", "exit", "(Ljava/lang/Runtime;I)V", false);
+                            return;
+                        }
                         if (owner.equals("okhttp3/Call") && name.equals("execute") && descriptor.equals("()Lokhttp3/Response;")) {
                             super.visitMethodInsn(Opcodes.INVOKESTATIC, "tvbox/runtime/HttpDiagnostics", newCz ? "executeNewCz" : "execute", "(Lokhttp3/Call;)Lokhttp3/Response;", false);
+                            return;
+                        }
+                        if (opcode == Opcodes.INVOKEVIRTUAL && owner.equals("java/net/Socket")
+                                && name.equals("getOutputStream") && descriptor.equals("()Ljava/io/OutputStream;")) {
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "tvbox/runtime/LoopbackReplies", "outputStream",
+                                "(Ljava/net/Socket;)Ljava/io/OutputStream;", false);
                             return;
                         }
                         if (opcode == Opcodes.INVOKEVIRTUAL && owner.equals("java/util/concurrent/CountDownLatch")
@@ -248,13 +283,20 @@ public final class BytecodeCompatibility {
                             return null;
                         }
                     }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-                    declared.put(reader.getClassName(), new ConstructorRepair.Declared(reader.getSuperName(), constructors));
+                    declared.put(reader.getClassName(), new ConstructorRepair.Declared(reader.getSuperName(), constructors, (reader.getAccess() & Opcodes.ACC_INTERFACE) != 0));
                 }
             }
         }
         try { ConstructorRepair.with(declared::get, () -> { rewriteClasses(original, destination, bridgeOwner); return null; }); }
         catch (IOException | RuntimeException error) { throw error; }
         catch (Exception error) { throw new IOException(error); }
+    }
+    /** A JAR signature's own files: the signature file, its signature block, and SIG-* blocks. */
+    static boolean signatureFile(String name) {
+        String upper = name.toUpperCase(java.util.Locale.ROOT);
+        if (!upper.startsWith("META-INF/") || upper.indexOf('/', 9) >= 0) return false;
+        return upper.endsWith(".SF") || upper.endsWith(".RSA") || upper.endsWith(".DSA") || upper.endsWith(".EC")
+            || upper.startsWith("META-INF/SIG-");
     }
     private static void rewriteClasses(Path original, Path destination, String bridgeOwner) throws IOException {
         Path temporary = Files.createTempFile(destination.getParent(), "compatible-", ".jar");
@@ -263,6 +305,10 @@ public final class BytecodeCompatibility {
             try (ZipFile input = new ZipFile(original.toFile()); ZipOutputStream output = new ZipOutputStream(Files.newOutputStream(temporary))) {
                 for (var entries = input.entries(); entries.hasMoreElements();) {
                     ZipEntry entry = entries.nextElement();
+                    // A signed JVM archive (a Tachiyomi extension JAR) keeps its signature's digests of the
+                    // original classes; with the rewritten ones beside them, loading any class fails with
+                    // "SHA-256 digest error". The rewritten archive is the host's own and goes unsigned.
+                    if (signatureFile(entry.getName())) continue;
                     byte[] bytes;
                     try (InputStream stream = input.getInputStream(entry)) { bytes = stream.readAllBytes(); }
                     if (entry.getName().endsWith(".class")) bytes = transform(bytes, bridges, bridgeOwner);

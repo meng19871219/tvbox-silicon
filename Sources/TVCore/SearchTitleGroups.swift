@@ -104,7 +104,39 @@ public enum SearchTitleGroups {
         }
         guard let wanted = core(keyword), let found = core(title) else { return false }
         // A bare season number ("喜人奇妙夜3") is a season too, on either side (#6510).
-        return TitleMatch.withoutBareSeasonNumber(found) == TitleMatch.withoutBareSeasonNumber(wanted)
+        if TitleMatch.withoutBareSeasonNumber(found) == TitleMatch.withoutBareSeasonNumber(wanted) { return true }
+        // A code that names the work itself (#6693): searching "sivr-059" found nothing exact, though every
+        // copy was titled "SIVR-059 【VR】…" — case was never the problem (normalizing folds it), the words
+        // after the code were. The code is the work's identifier, so a title whose first token is exactly
+        // that code is the work searched for; a longer or shorter code ("SIVR-0599", "SIVR-06") is not.
+        guard isCode(wanted) else { return false }
+        return firstToken(title) == wanted
+    }
+
+    /// How near a result is to what was searched for: 0 the title itself, 1 a title with the words in it, 2 the rest (an
+    /// alias, an author's other works, or whatever a source answers when it has nothing).
+    public static func distance(title: String, keyword: String) -> Int {
+        if isExact(title: title, keyword: keyword) { return 0 }
+        let wanted = TitleMatch.normalize(keyword)
+        return !wanted.isEmpty && TitleMatch.normalize(title).contains(wanted) ? 1 : 2
+    }
+
+    /// A work code, normalized: at least two letters then at least two digits, nothing else ("sivr059").
+    private static func isCode(_ normalized: String) -> Bool {
+        let letters = normalized.prefix { $0.isASCII && $0.isLetter }
+        let digits = normalized.dropFirst(letters.count)
+        return letters.count >= 2 && digits.count >= 2 && digits.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// A title's first token, normalized, past any bracketed note it opens with ("【VR】SIVR-059 …").
+    private static func firstToken(_ title: String) -> String {
+        var rest = Substring(title.trimmingCharacters(in: .whitespaces))
+        while let open = rest.first, "【[（(".contains(open),
+              let close = rest.firstIndex(where: { "】]）)".contains($0) }) {
+            rest = rest[rest.index(after: close)...].drop { $0.isWhitespace }
+        }
+        let token = rest.prefix { !$0.isWhitespace && !"【[（(】]）)".contains($0) }
+        return TitleMatch.normalize(String(token))
     }
 
     /// The work a title names: its core, normalized, with a season past the first kept apart (第二季 is another work to
@@ -205,6 +237,29 @@ public enum VideoQualityHint {
             return (item: item, key: (-max(own, claimed), -own, offset))
         }
         return keyed.sorted { $0.key < $1.key }.map(\.item)
+    }
+
+    /// The file size a copy's title or note names ("[4.20GB]", "850MB"), in bytes; nil when it names none.
+    /// Drive sources write it in the name, which is how a viewer tells a full copy from a squeezed one (#5707).
+    public static func sizeBytes(_ text: String) -> Int64? {
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = sizePattern.firstMatch(in: text, range: range),
+              let amount = Double((text as NSString).substring(with: match.range(at: 1))) else { return nil }
+        let scale: Double = switch (text as NSString).substring(with: match.range(at: 2)).lowercased() {
+        case "tb": 1_099_511_627_776
+        case "gb": 1_073_741_824
+        case "mb": 1_048_576
+        default: 1_024
+        }
+        let bytes = amount * scale
+        return bytes > 0 && bytes < 1e18 ? Int64(bytes) : nil
+    }
+    private static let sizePattern = try! NSRegularExpression(pattern: #"(?i)([0-9]+(?:\.[0-9]+)?)\s*(tb|gb|mb|kb)(?![a-z])"#)
+
+    /// `items` by the size their words name, largest first; the ones that name none come last, and equals keep their order.
+    public static func largestFirst<Item>(_ items: [Item], text: (Item) -> String) -> [Item] {
+        items.enumerated().map { (item: $1, size: sizeBytes(text($1)) ?? 0, offset: $0) }
+            .sorted { $0.size != $1.size ? $0.size > $1.size : $0.offset < $1.offset }.map(\.item)
     }
 
     /// "4K", "4K HDR", "1080P", "HDR"; nil when the text says nothing of the picture (or only SD).

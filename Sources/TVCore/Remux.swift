@@ -98,6 +98,25 @@ public enum Remux {
     /// positions match its subtitle menu; bitmap tracks and translated twins are left to their own renderers.
     public static func textSubtitles(_ url: URL) -> [RemuxTextSubtitleTrack] { session(url)?.textSubtitles ?? [] }
 
+    /// How far ahead AVPlayer is asked to buffer a repackaged file whose bytes are all on this device (`readsOnDevice`),
+    /// in seconds, sized to the device's memory. Loopback HTTP runs at gigabit speed, so leaving
+    /// `preferredForwardBufferDuration` at 0 lets AVPlayer pull 100+ seconds of 4K segments into `mediaplaybackd` /
+    /// `videocodecd` / `mediaparserd` (>1.5 GB on a 3 GB Apple TV), pushing the device into Jetsam OOM during
+    /// multi-episode playback (#8261).
+    public static func forwardBufferDuration(physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Double {
+        #if os(macOS)
+        return 60
+        #else
+        return physicalMemory <= 4 << 30 ? 20 : 30
+        #endif
+    }
+
+    /// Whether `url` is the repackager serving a file whose bytes are all on this device (`RemuxSource.isOnDevice`).
+    /// Only there is AVPlayer's read-ahead capped (`forwardBufferDuration`): whatever it gives up is made again at
+    /// once from the disk. A file read from a link, a drive or a plugin's server keeps the system's read-ahead, which
+    /// carries playback over the network's slow stretches; capped there, a slow stretch stalls the picture sooner.
+    public static func readsOnDevice(_ url: URL) -> Bool { session(url)?.source.isOnDevice ?? false }
+
     /// Whether `url` is served by the repackager: a file (`open`) or an HLS stream (`HLSRemux`).
     public static func isRemuxed(_ url: URL) -> Bool { identifier(url).map(RemuxStore.shared.contains) ?? false }
 
@@ -120,6 +139,13 @@ public enum Remux {
     public static func convertsHDRPicture(_ url: URL) -> Bool {
         guard let track = session(url)?.plan?.tracks.first, track.kind == .video else { return false }
         return track.toneMap && track.stream.doviProfile != 5
+    }
+
+    /// Whether the picture behind `url` is AV1 that is converted, as AVPlayer here can't show it as it is
+    /// (`RemuxPlan.Track.convertsAV1`): AetherEngine plays it instead (`AV1Playback`).
+    public static func convertsAV1Picture(_ url: URL) -> Bool {
+        guard let track = session(url)?.plan?.tracks.first, track.kind == .video else { return false }
+        return track.convertsAV1
     }
 
     /// Stops repackaging the file behind `url` and returns its source, still open, for the mpv engine to play;
@@ -164,7 +190,13 @@ public enum Remux {
     /// doesn't serve it. Read it before `handOff`, which forgets the file.
     public static func dolbyVisionSource(_ url: URL) -> DolbyVisionSource? {
         guard let track = session(url)?.plan.tracks.first, track.kind == .video, track.stream.dolbyVisionProfile > 0 else { return nil }
-        return DolbyVisionSource(profile: track.stream.dolbyVisionProfile, enhancement: track.stream.doviEnhancement)
+        return DolbyVisionSource(profile: track.stream.dolbyVisionProfile, enhancement: track.stream.doviEnhancement,
+                                 isDeclared: !track.stream.doviUndeclared)
+    }
+
+    /// Whether the file behind `url` has a TrueHD Atmos or DTS:X track (`ObjectAudio`). Read before `handOff`, as above.
+    public static func hasLosslessObjects(_ url: URL) -> Bool {
+        session(url)?.plan.tracks.contains(where: \.stream.hasLosslessObjects) == true
     }
 
     /// The source's Dolby Vision profile when the picture behind `url` is served without it or as another profile
@@ -232,6 +264,11 @@ public enum Remux {
         RemuxStore.shared.remove(id)?.close()
     }
 
+    /// What the file's stream holds past the repackager's own reads and, past `end`, the segments already made (#10249).
+    static func bufferedAhead(for url: URL, after end: Double?) -> Double {
+        guard let session = session(url) else { return 0 }
+        return session.source.bufferedAhead + (end.map(session.madeAhead(after:)) ?? 0)
+    }
     public static func transfer(for url: URL) -> (received: Int64, host: String?)? {
         if let source = session(url)?.source.transfer { return source }
         return liveTransfer(for: url)
@@ -258,10 +295,14 @@ public enum Remux {
         try await httpSource(url, headers: headers, configuration: RangeConnection.configuration, renewal: renewal)
     }
 
+    /// A plugin's server on this device asks its drive again for every request, 5 to 10 s each (#9489), so the first one
+    /// asks for the whole file and is read on, instead of a second one after a look at the first bytes.
+    static func asksWholeFile(_ url: URL) -> Bool { LoopbackPlaylist.isLoopback(url) }
+
     static func httpSource(_ url: URL, headers: [String: String], configuration: URLSessionConfiguration,
                            renewal: (@Sendable () async -> CloudStreams.Source?)? = nil) async throws -> RemuxSource {
         let counter = CloudCounter()
-        let probe = try await RangeConnection.open(url, headers: headers, from: 0, through: 1, configuration: configuration, counter: counter)
+        let probe = try await RangeConnection.open(url, headers: headers, from: 0, through: asksWholeFile(url) ? nil : 1, configuration: configuration, counter: counter)
         return try await streaming(url, headers: headers, probe: probe, configuration: configuration, counter: counter, renewal: renewal)
     }
 
@@ -292,9 +333,11 @@ public enum Remux {
     }
 
     static func sniffedSource(_ url: URL, headers: [String: String], configuration: URLSessionConfiguration,
-                              accepting: (Data) -> Bool = handles(_:), renewal: (@Sendable () async -> CloudStreams.Source?)? = nil) async -> RemuxSource? {
+                              accepting: (Data) -> Bool = handles(_:), renewal: (@Sendable () async -> CloudStreams.Source?)? = nil,
+                              wholeFile: Bool? = nil) async -> RemuxSource? {
         let counter = CloudCounter()
-        guard let probe = try? await RangeConnection.open(url, headers: headers, from: 0, through: 15, configuration: configuration, counter: counter) else { return nil }
+        let through: Int64? = wholeFile ?? asksWholeFile(url) ? nil : 15
+        guard let probe = try? await RangeConnection.open(url, headers: headers, from: 0, through: through, configuration: configuration, counter: counter) else { return nil }
         var head = Data()
         while head.count < 16, let data = try? await probe.read(at: Int64(head.count), count: 16 - head.count, readThrough: 0), !data.isEmpty { head.append(data) }
         guard accepting(head) else { probe.close(); return nil }
@@ -321,6 +364,7 @@ struct CloudRemuxSource: RemuxSource {
     }
     func read(at offset: Int64, count: Int) async throws -> Data { try await stream.read(at: Int(offset), count: count) }
     var transfer: (received: Int64, host: String?)? { (stream.counter.value, stream.host) }
+    var bufferedAhead: Double { stream.bufferedAhead.withLock { $0 } }
     func learned(duration seconds: Double) async { await stream.setDuration(seconds) }
     func close() async { await stream.clear() }
 }
@@ -336,6 +380,8 @@ public final class SharedRemuxSource: RemuxSource, @unchecked Sendable {
     public var length: Int64 { base.length }
     public func read(at offset: Int64, count: Int) async throws -> Data { try await base.read(at: offset, count: count) }
     public var transfer: (received: Int64, host: String?)? { base.transfer }
+    public var isOnDevice: Bool { base.isOnDevice }
+    public var bufferedAhead: Double { base.bufferedAhead }
     public func learned(duration seconds: Double) async { await base.learned(duration: seconds) }
     /// The repackaged file plays now: closing it closes the stream.
     public func adopt() { lock.withLock { adopted = true } }
@@ -353,6 +399,9 @@ public final class SharedRemuxSource: RemuxSource, @unchecked Sendable {
 final class StreamingRemuxSource: RemuxSource, @unchecked Sendable {
     static let readThrough: Int64 = 8 << 20
     static let kept = 2
+    /// FFmpeg reads an MKV's last bytes and then jumps back a little to its index: a response this near the end starts
+    /// here, so both come from it instead of a second request (7 s each from a plugin's server, #9489).
+    static let tail: Int64 = 1 << 20
     /// The first wait before a response that couldn't open is asked for again.
     nonisolated(unsafe) static var retryBase = 0.5
     let length: Int64
@@ -393,7 +442,7 @@ final class StreamingRemuxSource: RemuxSource, @unchecked Sendable {
             try Task.checkCancellation()
             lock.withLock { connections.count >= Self.kept ? connections.removeFirst() : nil }?.close()
             Diagnostics.shared.record(.debug, "remux", "link reopened at=\(offset)")
-            let next = try await reopen(at: offset)
+            let next = try await reopen(at: opened == 1 ? min(offset, max(0, length - Self.tail)) : offset)
             let stale: Bool = lock.withLock {
                 if closed { return true }
                 connections.append(next)
@@ -407,21 +456,35 @@ final class StreamingRemuxSource: RemuxSource, @unchecked Sendable {
     /// little later; a plugin's loopback proxy that stopped listening is asked where it listens now; a refused link is
     /// renewed. Anything else, or the same failure a few times over, fails the read.
     private func reopen(at offset: Int64) async throws -> RangeConnection {
-        var backoff = Backoff(base: Self.retryBase, ceiling: 4, attempts: 3)
+        var backoff = Backoff(base: Self.retryBase, ceiling: 4, attempts: 3), gatewayFailures = 0
         while true {
             let (address, fields) = lock.withLock { (url, headers) }
             do { return try await RangeConnection.open(address, headers: fields, from: offset, configuration: configuration, counter: counter) }
             catch {
                 if TransientRetry.isCancellation(error) || Task.isCancelled { throw error }
-                if TransientRetry.urlCode(error) == .cannotConnectToHost, EmbeddedJarHost.isPluginProxy(address),
+                let refused = TransientRetry.urlCode(error) == .cannotConnectToHost && LoopbackPlaylist.isLoopback(address)
+                if refused, EmbeddedJarHost.isPluginProxy(address),
                    let moved = try? await EmbeddedJarHost.shared.recoverProxy(address), moved != address {
                     Diagnostics.shared.record(.warning, "remux", "plugin proxy listens again port=\(moved.port ?? 0)")
                     lock.withLock { url = moved }
                     continue
                 }
-                if TransientRetry.isExpired(error), let renewal, lock.withLock({ renewedAt.map { Date().timeIntervalSince($0) > 60 } ?? true }) {
+                if refused, case let moved = await CatPawOpen.recoverProxy(address), moved != address {
+                    lock.withLock { url = moved }
+                    continue
+                }
+                // Suspension can take the port of a source or its precached copy. Resolve the episode again
+                // just as for an expired link, so the next range starts where the buffered bytes ended (#8375).
+                // A plugin's own server answers 502 for good once the drive refuses the link it holds, as after a VPN was
+                // turned off: the drive gave that link to the other address (#8872). The plugin resolves it again, often
+                // under the same local address.
+                if LoopbackPlaylist.isLoopback(address), let status = TransientRetry.status(error), (500...504).contains(status) { gatewayFailures += 1 }
+                let spent = gatewayFailures > 1
+                if refused || spent || TransientRetry.isExpired(error), let renewal,
+                   lock.withLock({ renewedAt.map { Date().timeIntervalSince($0) > 60 } ?? true }) {
                     lock.withLock { renewedAt = Date() }
-                    if let fresh = await renewal(), Int64(fresh.length) == length, fresh.url != address {
+                    if let fresh = await renewal(), Int64(fresh.length) == length, fresh.url != address || spent {
+                        gatewayFailures = 0
                         Diagnostics.shared.record(.info, "remux", "link renewed host=\(fresh.url.host() ?? "-")")
                         lock.withLock { url = fresh.url; headers = fresh.headers }
                         continue
@@ -461,6 +524,8 @@ final class RangeConnection: NSObject, URLSessionDataDelegate, @unchecked Sendab
     /// About two seconds of a drive's speed ahead, and what FFmpeg may jump back over: at most 16 MB each.
     static let ahead = 8 << 20
     static let behind: Int64 = 4 << 20
+    /// How far a response that was paused may still run ahead before it is let go (`cut`).
+    static let cutAhead = 32 << 20
 
     let first: Int64
     /// The response's last byte and the file's length, from its Content-Range.
@@ -522,8 +587,9 @@ final class RangeConnection: NSObject, URLSessionDataDelegate, @unchecked Sendab
                     let start = buffer.startIndex + Int(offset - base)
                     let data = Data(buffer[start..<min(buffer.endIndex, start + count)])
                     position = max(position, offset + Int64(data.count))
-                    // Drop what lies well behind the reader, keeping `behind` for jumps back.
-                    let keep = position - Self.behind
+                    // Drop what lies well behind the reader, keeping `behind` for jumps back. A read that skipped ahead
+                    // and was let go before its bytes came leaves `position` past what arrived: count from the end then.
+                    let keep = min(position, end) - Self.behind
                     if keep - base > Self.behind {
                         buffer.removeSubrange(buffer.startIndex..<buffer.startIndex + Int(keep - base))
                         base = keep
@@ -603,11 +669,24 @@ final class RangeConnection: NSObject, URLSessionDataDelegate, @unchecked Sendab
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         counter.add(data.count)
+        var cut = false, at: Int64 = 0
         let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            guard !finished else { return [] }
             buffer.append(data)
-            if !paused, base + Int64(buffer.count) - position > Int64(Self.ahead) { paused = true; dataTask.suspend() }
+            let ahead = base + Int64(buffer.count) - position
+            if !paused, ahead > Int64(Self.ahead) { paused = true; dataTask.suspend() }
+            // Paused and still arriving: the suspension didn't hold. A task resumed once may let `suspend()` pass and
+            // send on at the line's speed (seen on macOS 27 from a server on this Mac: the whole 4 GB file in seconds),
+            // and an Apple TV repackaging a drive's 4.7 GB episode for an AirPlay speaker was quit for memory within
+            // minutes (#7715). The response is let go here, its bytes kept; reading past them opens another at that
+            // place (`StreamingRemuxSource`), so it costs one request per `cutAhead` read, and memory stays bounded.
+            else if paused, ahead > Int64(Self.cutAhead) { cut = true; finished = true; at = base + Int64(buffer.count) }
             defer { self.waiters = [:] }
             return Array(self.waiters.values)
+        }
+        if cut {
+            Diagnostics.shared.record(.debug, "remux", "link ran on while paused; let go at=\(at)")
+            dataTask.cancel()
         }
         waiters.forEach { $0.resume() }
     }
@@ -633,6 +712,7 @@ final class FileRemuxSource: RemuxSource, @unchecked Sendable {
         }
     }
     var transfer: (received: Int64, host: String?)? { nil }
+    var isOnDevice: Bool { true }
     func close() async { lock.withLock { try? handle.close() } }
 }
 
@@ -694,10 +774,19 @@ actor RemuxServer {
     private var listener: NWListener?
     private var address: URL?
     private var starting: Task<URL, Error>?
+    /// Whether nothing listens at an address any more.
+    private let refuses: @Sendable (URL) async -> Bool
+
+    init(refuses: @escaping @Sendable (URL) async -> Bool = { await PlaybackFailure.loopbackPortRefuses($0) }) { self.refuses = refuses }
 
     func base() async throws -> URL {
-        // A suspended iOS app loses its sockets; a listener that is no longer ready is replaced.
-        if let address, listener?.state == .ready { return address }
+        // iOS takes back a suspended app's listening sockets, and the listener may still say it is ready while its port
+        // refuses: a stream opened after a pause in the background got the dead address (#9470).
+        if let address, let current = listener, current.state == .ready {
+            guard await refuses(address) else { return address }
+            // Another caller may have replaced it meanwhile.
+            guard listener === current else { return try await base() }
+        }
         if let starting { return try await starting.value }
         listener?.cancel(); listener = nil; address = nil
         let task = Task { try await self.listen() }

@@ -288,6 +288,15 @@ public final class HttpDiagnostics {
     /** The running request showed the app a sign-in code, so the viewer may sign in on the drive's page instead. */
     static void prompted() { loginState().prompted = true; }
 
+    /**
+     * Whether the request that just ended on this thread showed a sign-in code nobody scanned. The plugin may have
+     * noted that its code ran out and answer every later request with that note, without asking again (#9633).
+     */
+    public static boolean codeUnanswered() {
+        State ended = state.get();
+        return ended.prompted && ended.signedInAt == 0;
+    }
+
     public static void throwIfLoginRequired() {
         CloudLoginRequired login = loginState().loginRequired;
         if (login != null) throw login;
@@ -323,11 +332,24 @@ public final class HttpDiagnostics {
         }
         if (current.active && signedIn > 0 && System.currentTimeMillis() >= signedIn) throw new SignedIn();
         if (current.active && current.initializationDeadlineNanos != 0
-                && System.nanoTime() - current.initializationDeadlineNanos >= 0) throw new RequestStopped();
+                && System.nanoTime() - current.initializationDeadlineNanos >= 0
+                && !finishesInitializer((System.nanoTime() - current.initializationDeadlineNanos) / 1_000_000)) throw new RequestStopped();
         var stop = current.stopAt;
         if (!current.active || stop == null) return;
         long at = stop.get();
-        if (at > 0 && System.currentTimeMillis() >= at) throw new RequestStopped();
+        if (at > 0 && System.currentTimeMillis() >= at && !finishesInitializer(System.currentTimeMillis() - at)) throw new RequestStopped();
+    }
+
+    private static final long INITIALIZER_GRACE_MILLIS = Long.getLong("tvbox.initializerGraceMillis", 10_000);
+
+    /**
+     * Whether a request stopped `late` ms ago is inside a class's static initializer, which may still finish. An Error
+     * there leaves the class unusable ("Could not initialize class"), and every later request of the source failed
+     * until the app was restarted (merge.T.W). One that goes on for longer than the grace is stopped all the same.
+     */
+    private static boolean finishesInitializer(long late) {
+        return late < INITIALIZER_GRACE_MILLIS
+            && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("<clinit>")));
     }
 
     /** The drive whose Android QR sign-in a plugin request starts, or null. */

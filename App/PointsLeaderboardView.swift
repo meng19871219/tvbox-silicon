@@ -185,6 +185,8 @@ struct PointsLeaderboardView: View {
         var lines = [board.period == .lastMonth
             ? L10n.text("Points earned in the last 30 days, today included. People with the same points share a rank.")
             : L10n.text("Everyone's points so far. People with the same points share a rank.")]
+        // How many people are ranked, beside the viewer's place (#8491): the list itself ends at the first 50.
+        if let standing = board.standing { lines.append(L10n.text("You") + " · " + standing) }
         if let me = board.me {
             if !me.shown { lines.append(L10n.text("You've left the leaderboards. Turn on Show Me on Leaderboards in Settings › Account to come back.")) }
             else if me.rank == nil { lines.append(L10n.text("You don't have points here yet.")) }
@@ -192,7 +194,7 @@ struct PointsLeaderboardView: View {
             lines.append(L10n.text("Sign in under Settings › Account to see your own rank."))
         }
         if let updated = board.updated {
-            lines.append(L10n.text("Updated %@", Date(timeIntervalSince1970: updated).formatted(date: .omitted, time: .shortened)))
+            lines.append(L10n.text("Updated %@", Date(timeIntervalSince1970: updated).formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: L10n.locale))))
         }
         return lines.joined(separator: "\n")
     }
@@ -252,13 +254,17 @@ struct PointsLeaderboardView: View {
     private func load(_ period: Leaderboard.Period) async {
         guard !loading.contains(period) else { return }
         loading.insert(period)
+        // A retry leaves the error behind at once, so the page shows it is loading again; keeping the
+        // failure up with only a disabled button read as a dead button for the whole request (#10486).
+        failures[period] = nil
         defer { loading.remove(period) }
         // Its own task: the page's task restarting (switching tabs) mustn't cancel the request halfway.
         // The store first: it drops a session a removed install left in the keychain before anything reads it.
         let accounts = AccountStore.shared
         let fetch = Task { try await Leaderboard.fetch(period, token: AccountKeychain.token()) }
         // Meanwhile the account (read at most every few minutes): the pinned row shows its name and picture.
-        await accounts.refresh()
+        // Not waited for: with the servers out of reach it kept Refresh and Try Again off long after the board had failed (#10486).
+        Task { await accounts.refresh() }
         do {
             let fetched = try await fetch.value
             withAnimation(.easeOut(duration: 0.2)) { boards[period] = fetched }

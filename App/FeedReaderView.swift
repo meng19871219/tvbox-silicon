@@ -76,11 +76,11 @@ struct FeedReaderView: View {
         }
         .background { Backdrop() }
         .screenTitle(feedTitle)
-        .onAppear { if !article.read { store.setRead(true, article: article) } }
+        .onAppear { if !store.isRead(article) { store.setRead(true, article: article) } }
         .task(id: article.id) {
             let feed = article.feed, id = article.item.id, summary = article.item.summary
             paragraphs = await Task.detached(priority: .userInitiated) {
-                FeedLibrary.shared.item(id, in: feed)?.paragraphs ?? summary.map { [$0] } ?? []
+                await FeedLibrary.shared.paragraphs(of: id, in: feed) ?? summary.map { [$0] } ?? []
             }.value
         }
         .onDisappear { paragraphs = nil }
@@ -145,7 +145,7 @@ struct FeedReaderView: View {
         var parts = [feedTitle]
         if let author = article.item.author, !author.isEmpty { parts.append(author) }
         if let date = article.item.published ?? article.item.updated {
-            parts.append(date.formatted(date: .abbreviated, time: .shortened))
+            parts.append(date.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: L10n.locale)))
         }
         return parts.joined(separator: " · ")
     }

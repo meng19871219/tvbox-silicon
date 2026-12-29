@@ -16,7 +16,7 @@ enum DiscoverFilterSection: String, CaseIterable {
             case .genres: value = filter.genres.sorted().compactMap { DiscoverGenres.names[$0].map { L10n.text($0) } }.joined(separator: "、")
             case .years: value = filter.from == filter.to ? filter.from : "\(filter.from)–\(filter.to)"
             case .sort: value = L10n.text(["popularity.desc": "Popularity ↓", "popularity.asc": "Popularity ↑", "vote_average.desc": "Rating ↓", "vote_average.asc": "Rating ↑", "date.desc": "Newest First", "date.asc": "Oldest First", "vote_count.desc": "Most Votes", "revenue.desc": "Highest Revenue"][filter.sort] ?? "Popularity ↓")
-            case .platform: value = ["213":"Netflix", "2739":"Disney+", "2552":"Apple TV+", "49":"HBO", "174":"Warner Bros.", "33":"Universal", "4":"Paramount", "34":"Sony Pictures", "2":"Disney"][filter.company] ?? ""
+            case .platform: value = ["213":"Netflix", "2739":"Disney+", "2552":"Apple TV+", "49":"HBO", "1024":"Prime Video", "4330":"Paramount+", "174":"Warner Bros.", "33":"Universal", "4":"Paramount", "34":"Sony Pictures", "2":"Disney"][filter.company] ?? ""
             case .language: value = filter.originalLanguage.isEmpty ? "" : Locale(identifier: TMDBMatch.language).localizedString(forLanguageCode: filter.originalLanguage) ?? ""
             case .region: value = filter.region.isEmpty ? "" : Locale(identifier: TMDBMatch.language).localizedString(forRegionCode: filter.region) ?? ""
             case .keywords: value = filter.keywords.map(\.name).joined(separator: "、")
@@ -31,6 +31,10 @@ struct DiscoverSearchFilters: View {
     @Environment(\.colorScheme) private var scheme
     @Binding var filter: TMDBCatalog.Filter
     let section: DiscoverFilterSection
+    /// Called after a choice in a single-choice section, so its panel can close and show the results
+    /// the choice already refreshed (#8452). Genres and keywords stay open for several picks, and
+    /// Sort keeps its rating, votes and runtime groups reachable after a sort order is picked.
+    var onFinished: () -> Void = {}
     @State private var keyword = ""
     @State private var suggestions: [TMDBCatalog.Keyword] = []
     @State private var lookingUp = false
@@ -174,7 +178,13 @@ struct DiscoverSearchFilters: View {
         }
     }
     private func choice(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        FilterChoiceButton(title: title, selected: selected, action: action)
+        FilterChoiceButton(title: title, selected: selected) {
+            action()
+            switch section {
+            case .type, .years, .platform, .language, .region: onFinished()
+            case .genres, .sort, .keywords: break
+            }
+        }
     }
     private func range(_ title: String, from: Binding<String>, to: Binding<String>, hint: String, id: String) -> some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -190,7 +200,7 @@ struct DiscoverSearchFilters: View {
         }
     }
     static func platforms(_ kind: TMDBCatalog.SearchKind) -> [(String, String)] {
-        kind == .tv ? [("213", "Netflix"), ("2739", "Disney+"), ("2552", "Apple TV+"), ("49", "HBO")]
+        kind == .tv ? [("213", "Netflix"), ("2739", "Disney+"), ("2552", "Apple TV+"), ("49", "HBO"), ("1024", "Prime Video"), ("4330", "Paramount+")]
             : [("174", "Warner Bros."), ("33", "Universal"), ("4", "Paramount"), ("34", "Sony Pictures"), ("2", "Disney")]
     }
     static func sortOptions(_ kind: TMDBCatalog.SearchKind) -> [(String, String)] {
